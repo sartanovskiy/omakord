@@ -414,6 +414,10 @@ Backend::Backend(WorkerClient *worker,
     });
 
     connect(m_worker, &WorkerClient::transcribeFinished, this, [this](const WorkerTranscribeResult &res) {
+        if (!m_pendingCaptureWav.isEmpty()) {
+            QFile::remove(m_pendingCaptureWav);
+            m_pendingCaptureWav.clear();
+        }
         if (!res.ok) {
             setErrorMessage(res.error);
             setStatusText(tr("Transcription failed"));
@@ -438,6 +442,10 @@ Backend::Backend(WorkerClient *worker,
     });
     connect(m_audioCapture, &AudioCapture::elapsedSecondsChanged, this, &Backend::captureElapsedChanged);
     connect(m_audioCapture, &AudioCapture::captureFinished, this, [this](const QString &wavPath) {
+        if (!m_pendingCaptureWav.isEmpty() && m_pendingCaptureWav != wavPath)
+            QFile::remove(m_pendingCaptureWav);
+        m_pendingCaptureWav = wavPath;
+
         const QFileInfo fi(wavPath);
         m_sourceName = fi.fileName();
         emit sourceNameChanged();

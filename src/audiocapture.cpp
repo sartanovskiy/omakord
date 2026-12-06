@@ -146,6 +146,7 @@ void AudioCapture::handleProcessFinished(int exitCode, QProcess::ExitStatus exit
         if (hasAudio) {
             emit captureFinished(m_outputPath);
         } else {
+            QFile::remove(m_outputPath);
             const QString detail = stderrText.isEmpty() ? QString() : QStringLiteral(": ") + stderrText;
             emit errorOccurred(tr("PipeWire capture produced no audio data%1").arg(detail));
         }
@@ -157,6 +158,7 @@ void AudioCapture::handleProcessFinished(int exitCode, QProcess::ExitStatus exit
         return;
     }
 
+    QFile::remove(m_outputPath);
     const QString detail = stderrText.isEmpty()
         ? tr("pw-record exited unexpectedly")
         : stderrText;
@@ -170,6 +172,7 @@ void AudioCapture::handleProcessError(QProcess::ProcessError error) {
     if (error == QProcess::FailedToStart) {
         m_elapsedTimer.stop();
         m_killTimer.stop();
+        QFile::remove(m_outputPath);
         const QString errStr = m_process ? m_process->errorString() : tr("failed to start");
         if (m_process) {
             m_process->deleteLater();

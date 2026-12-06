@@ -192,4 +192,5 @@ private:
     QStringList m_missingDependencies;
     bool m_reducedMotion = false;
     QString m_lastExportPath;
+    QString m_pendingCaptureWav;
 };
