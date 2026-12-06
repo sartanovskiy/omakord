@@ -67,6 +67,7 @@ Rectangle {
                     { key: "Space", desc: qsTr("Play / Pause") },
                     { key: "1 / 2 / 3 / 4", desc: qsTr("Switch workspace view") },
                     { key: "S", desc: qsTr("Toggle split view (Piano Roll + Staff)") },
+                    { key: "I", desc: qsTr("Toggle system & engine inspector rail") },
                     { key: "R", desc: qsTr("Start / Stop PipeWire audio capture") },
                     { key: "O", desc: qsTr("Open audio or MIDI file") },
                     { key: "E", desc: qsTr("Export MIDI file") },
