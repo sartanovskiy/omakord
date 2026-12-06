@@ -538,8 +538,8 @@ private slots:
         QCOMPARE(wavBytes.mid(8, 4), QByteArray("WAVE"));
         QCOMPARE(wavBytes.mid(12, 4), QByteArray("fmt "));
         QCOMPARE(wavBytes.mid(36, 4), QByteArray("data"));
-        const quint32 riffSize = qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(wavBytes.constData() + 4));
-        const quint32 dataSize = qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(wavBytes.constData() + 40));
+        const quint32 riffSize = readU32LE(wavBytes, 4);
+        const quint32 dataSize = readU32LE(wavBytes, 40);
         QCOMPARE(dataSize, static_cast<quint32>(rawPcm.size()));
         QCOMPARE(riffSize, static_cast<quint32>(36 + rawPcm.size()));
 
@@ -684,9 +684,9 @@ private slots:
         QCOMPARE(wavFull.mid(8, 4), QByteArray("WAVE"));
         QCOMPARE(wavFull.mid(12, 4), QByteArray("fmt "));
         QCOMPARE(wavFull.mid(36, 4), QByteArray("data"));
-        const quint16 channels = qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(wavFull.constData() + 22));
-        const quint32 sampleRate = qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(wavFull.constData() + 24));
-        const quint32 dataSize = qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(wavFull.constData() + 40));
+        const quint16 channels = readU16LE(wavFull, 22);
+        const quint32 sampleRate = readU32LE(wavFull, 24);
+        const quint32 dataSize = readU32LE(wavFull, 40);
         QCOMPARE(channels, static_cast<quint16>(2));
         QCOMPARE(sampleRate, static_cast<quint32>(44100));
         QCOMPARE(dataSize, static_cast<quint32>(wavFull.size() - 44));
@@ -851,6 +851,24 @@ private slots:
     }
 
 private:
+    static quint16 readU16LE(const QByteArray &data, int offset) {
+        if (offset < 0 || offset + 2 > data.size())
+            return 0;
+        const auto b0 = static_cast<quint16>(static_cast<uchar>(data.at(offset)));
+        const auto b1 = static_cast<quint16>(static_cast<uchar>(data.at(offset + 1)));
+        return static_cast<quint16>(b0 | (b1 << 8));
+    }
+
+    static quint32 readU32LE(const QByteArray &data, int offset) {
+        if (offset < 0 || offset + 4 > data.size())
+            return 0;
+        const auto b0 = static_cast<quint32>(static_cast<uchar>(data.at(offset)));
+        const auto b1 = static_cast<quint32>(static_cast<uchar>(data.at(offset + 1)));
+        const auto b2 = static_cast<quint32>(static_cast<uchar>(data.at(offset + 2)));
+        const auto b3 = static_cast<quint32>(static_cast<uchar>(data.at(offset + 3)));
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
     static void writeFile(const QString &path, const QByteArray &contents) {
         QFile file(path);
         QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
