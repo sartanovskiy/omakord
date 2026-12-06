@@ -67,13 +67,14 @@ def test_ingest_url_success_writes_atomic_wav(monkeypatch: pytest.MonkeyPatch, t
 
     def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         commands.append(cmd)
-        if cmd[0] == "yt-dlp":
+        prog = Path(cmd[0]).name
+        if prog == "yt-dlp":
             out_idx = cmd.index("-o") + 1
             template = cmd[out_idx]
             downloaded = Path(template.replace("%(ext)s", "webm"))
             downloaded.write_bytes(b"fake-webm-audio")
             return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
-        if cmd[0] == "ffmpeg":
+        if prog == "ffmpeg":
             out_wav = Path(cmd[-1])
             _write_dummy_wav(out_wav, sample_rate=44100, channels=2, duration_sec=0.5)
             return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
@@ -93,3 +94,23 @@ def test_ingest_url_success_writes_atomic_wav(monkeypatch: pytest.MonkeyPatch, t
     assert len(commands) == 2
     # Ensure temp directory was cleaned up
     assert [p.name for p in target_wav.parent.iterdir()] == ["ingested.wav"]
+
+
+def test_ingest_handles_ffmpeg_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr("omakord_worker.ingest.shutil.which", lambda name: f"/usr/bin/{name}")
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        prog = Path(cmd[0]).name
+        if prog == "yt-dlp":
+            out_idx = cmd.index("-o") + 1
+            downloaded = Path(cmd[out_idx].replace("%(ext)s", "webm"))
+            downloaded.write_bytes(b"fake-webm-audio")
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="Invalid data found")
+
+    monkeypatch.setattr("omakord_worker.ingest.subprocess.run", _fake_run)
+
+    with pytest.raises(IngestError) as exc_info:
+        ingest_url("https://example.com/corrupt", tmp_path / "out.wav")
+    assert exc_info.value.code == "INGEST_TRANSCODE_FAILED"
+    assert not (tmp_path / "out.wav").exists()
