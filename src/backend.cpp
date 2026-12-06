@@ -1,0 +1,599 @@
+#include "backend.h"
+
+#include "portalfilepicker.h"
+#include "theme.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QStandardPaths>
+#include <QUrl>
+
+namespace {
+
+QString computeDegree(const QString &chordLabel) {
+    if (chordLabel.isEmpty() || chordLabel == QLatin1String("---"))
+        return QStringLiteral("--");
+    // Reference degree against C major until M2 adds full key-aware harmonic analysis.
+    QString root = chordLabel.left(1);
+    if (chordLabel.size() > 1 && (chordLabel[1] == '#' || chordLabel[1] == 'b'))
+        root = chordLabel.left(2);
+    const bool isMinor = chordLabel.mid(root.size()).startsWith('m')
+                         && !chordLabel.mid(root.size()).startsWith(QStringLiteral("maj"));
+    static const QHash<QString, QString> majorMap = {
+        {"C", "I"}, {"D", "II"}, {"E", "III"}, {"F", "IV"},
+        {"G", "V"}, {"A", "VI"}, {"B", "VII"},
+    };
+    const QString numeral = majorMap.value(root, QStringLiteral("--"));
+    if (numeral == QLatin1String("--"))
+        return numeral;
+    return isMinor ? numeral.toLower() : numeral;
+}
+
+QString jsonString(const QJsonObject &obj) {
+    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)) + QLatin1Char('\n');
+}
+
+CliResult cliError(const QString &code, const QString &message, bool asJson, int exitCode = 1) {
+    CliResult res;
+    res.exitCode = exitCode;
+    res.stderrText = QStringLiteral("Error [%1]: %2\n").arg(code, message);
+    if (asJson) {
+        QJsonObject obj;
+        obj.insert(QStringLiteral("ok"), false);
+        obj.insert(QStringLiteral("code"), code);
+        obj.insert(QStringLiteral("error"), message);
+        res.stdoutText = jsonString(obj);
+    }
+    return res;
+}
+
+QString helpText() {
+    return QStringLiteral(
+        "Omakord 0.1.0 — Open-source Linux/Omarchy desktop music workbench\n\n"
+        "Usage:\n"
+        "  omakord [open <file>]                       Launch GUI (optionally opening MIDI/audio)\n"
+        "  omakord status [--json]                     Show worker, model, and DAW target readiness\n"
+        "  omakord setup [--engine <id>] [--json]      Install/verify AI worker model weights\n"
+        "  omakord transcribe <audio> [--output <mid>] [--engine <id>] [--json]\n"
+        "                                              Transcribe audio file to MIDI\n"
+        "  omakord export <input.mid> [--output <path>] [--target <id>] [--open] [--json]\n"
+        "                                              Normalize/export MIDI and optionally open in DAW\n"
+        "  omakord --help | --version\n");
+}
+
+} // namespace
+
+CliResult runCli(const QStringList &args, WorkerClient *injectedWorker, ExportManager *injectedExporter) {
+    const bool asJson = args.contains(QStringLiteral("--json"));
+    if (args.isEmpty() || args.first() == QLatin1String("--help")
+        || args.first() == QLatin1String("-h") || args.first() == QLatin1String("help")) {
+        return {0, helpText(), {}};
+    }
+    if (args.first() == QLatin1String("--version") || args.first() == QLatin1String("-v")) {
+        if (asJson) {
+            QJsonObject obj;
+            obj.insert(QStringLiteral("ok"), true);
+            obj.insert(QStringLiteral("app"), QStringLiteral("omakord"));
+            obj.insert(QStringLiteral("version"), QStringLiteral("0.1.0"));
+            return {0, jsonString(obj), {}};
+        }
+        return {0, QStringLiteral("omakord 0.1.0\n"), {}};
+    }
+
+    WorkerClient defaultWorker;
+    ExportManager defaultExporter;
+    WorkerClient *worker = injectedWorker ? injectedWorker : &defaultWorker;
+    ExportManager *exporter = injectedExporter ? injectedExporter : &defaultExporter;
+
+    const QString cmd = args.first();
+
+    if (cmd == QLatin1String("status")) {
+        const WorkerStatusResult ws = worker->checkStatusSync();
+        QStringList missing = ws.missing;
+        if (!ws.ok && !ws.errorCode.isEmpty())
+            missing.prepend(QStringLiteral("omakord-worker"));
+
+        QJsonArray targetsArr;
+        for (const auto &t : exporter->detectedTargets()) {
+            QJsonObject tObj;
+            tObj.insert(QStringLiteral("id"), t.id);
+            tObj.insert(QStringLiteral("name"), t.name);
+            tObj.insert(QStringLiteral("command"), t.command);
+            targetsArr.append(tObj);
+        }
+
+        const QString themePath = QDir::homePath() + QStringLiteral("/.local/state/omarchy/current/theme/colors.toml");
+        QJsonObject workerObj;
+        workerObj.insert(QStringLiteral("ok"), ws.ok);
+        workerObj.insert(QStringLiteral("ready"), ws.ready);
+        workerObj.insert(QStringLiteral("data_dir"), ws.dataDir);
+        workerObj.insert(QStringLiteral("engines"), ws.engines);
+        if (!ws.ok) {
+            workerObj.insert(QStringLiteral("error"), ws.error);
+            workerObj.insert(QStringLiteral("code"), ws.errorCode);
+        }
+
+        QJsonObject obj;
+        obj.insert(QStringLiteral("ok"), true);
+        obj.insert(QStringLiteral("app"), QStringLiteral("omakord"));
+        obj.insert(QStringLiteral("version"), QStringLiteral("0.1.0"));
+        obj.insert(QStringLiteral("ready"), ws.ok && ws.ready);
+        obj.insert(QStringLiteral("worker"), workerObj);
+        obj.insert(QStringLiteral("missing"), QJsonArray::fromStringList(missing));
+        obj.insert(QStringLiteral("targets"), targetsArr);
+        obj.insert(QStringLiteral("default_target"), exporter->defaultTargetId());
+        obj.insert(QStringLiteral("theme_accent"), Theme::readAccent(themePath));
+        obj.insert(QStringLiteral("theme_background"), Theme::readBackground(themePath));
+
+        if (asJson)
+            return {0, jsonString(obj), {}};
+
+        QString text = QStringLiteral("Omakord 0.1.0\nReady: %1\nDefault target: %2\n")
+                           .arg((ws.ok && ws.ready) ? QStringLiteral("yes") : QStringLiteral("no"),
+                                exporter->defaultTargetId().isEmpty() ? QStringLiteral("none") : exporter->defaultTargetId());
+        if (!missing.isEmpty())
+            text += QStringLiteral("Missing: %1\n").arg(missing.join(QStringLiteral(", ")));
+        if (!ws.ok && !ws.error.isEmpty())
+            text += QStringLiteral("Worker: %1\n").arg(ws.error);
+        return {0, text, {}};
+    }
+
+    if (cmd == QLatin1String("setup")) {
+        QString engine = QStringLiteral("basic-pitch");
+        for (int i = 1; i < args.size(); ++i) {
+            if (args[i] == QLatin1String("--engine") && i + 1 < args.size())
+                engine = args[++i];
+        }
+        const WorkerGenericResult res = worker->runSetupSync(engine);
+        if (!res.ok)
+            return cliError(res.errorCode, res.error, asJson, 1);
+        if (asJson)
+            return {0, jsonString(res.payload), {}};
+        return {0, QStringLiteral("Engine '%1' setup complete.\n").arg(engine), {}};
+    }
+
+    if (cmd == QLatin1String("transcribe")) {
+        QString inputPath;
+        QString outputMid;
+        QString engine = QStringLiteral("basic-pitch");
+        for (int i = 1; i < args.size(); ++i) {
+            if ((args[i] == QLatin1String("--input") || args[i] == QLatin1String("-i")) && i + 1 < args.size()) {
+                inputPath = args[++i];
+            } else if ((args[i] == QLatin1String("--output") || args[i] == QLatin1String("--output-mid")
+                        || args[i] == QLatin1String("-o")) && i + 1 < args.size()) {
+                outputMid = args[++i];
+            } else if (args[i] == QLatin1String("--engine") && i + 1 < args.size()) {
+                engine = args[++i];
+            } else if (!args[i].startsWith('-') && inputPath.isEmpty()) {
+                inputPath = args[i];
+            }
+        }
+        if (inputPath.isEmpty())
+            return cliError(QStringLiteral("INVALID_ARGUMENTS"),
+                            QStringLiteral("Missing input audio path for 'transcribe'."), asJson, 2);
+        if (outputMid.isEmpty()) {
+            const QFileInfo fi(inputPath);
+            outputMid = QDir(fi.absolutePath()).filePath(fi.completeBaseName() + QStringLiteral(".mid"));
+        }
+
+        const WorkerTranscribeResult res = worker->transcribeSync(inputPath, outputMid, engine);
+        if (!res.ok)
+            return cliError(res.errorCode, res.error, asJson, 1);
+
+        QJsonArray notesArr;
+        for (const auto &n : res.notes) {
+            QJsonObject nObj;
+            nObj.insert(QStringLiteral("pitch"), n.pitch);
+            nObj.insert(QStringLiteral("start"), n.start);
+            nObj.insert(QStringLiteral("end"), n.end);
+            nObj.insert(QStringLiteral("velocity"), n.velocity);
+            nObj.insert(QStringLiteral("channel"), n.channel);
+            notesArr.append(nObj);
+        }
+        QJsonObject obj;
+        obj.insert(QStringLiteral("ok"), true);
+        obj.insert(QStringLiteral("engine"), res.engine);
+        obj.insert(QStringLiteral("duration_sec"), res.durationSec);
+        obj.insert(QStringLiteral("bpm"), res.bpm);
+        obj.insert(QStringLiteral("midi_path"), res.midiPath);
+        obj.insert(QStringLiteral("notes"), notesArr);
+
+        if (asJson)
+            return {0, jsonString(obj), {}};
+        return {0, QStringLiteral("Transcribed %1 notes to %2\n").arg(res.notes.size()).arg(res.midiPath), {}};
+    }
+
+    if (cmd == QLatin1String("export")) {
+        QString inputMid;
+        QString outputPath;
+        QString targetId;
+        bool openAfter = false;
+        for (int i = 1; i < args.size(); ++i) {
+            if ((args[i] == QLatin1String("--input") || args[i] == QLatin1String("-i")) && i + 1 < args.size()) {
+                inputMid = args[++i];
+            } else if ((args[i] == QLatin1String("--output") || args[i] == QLatin1String("-o")) && i + 1 < args.size()) {
+                outputPath = args[++i];
+            } else if (args[i] == QLatin1String("--target") && i + 1 < args.size()) {
+                targetId = args[++i];
+            } else if (args[i] == QLatin1String("--open")) {
+                openAfter = true;
+            } else if (!args[i].startsWith('-') && inputMid.isEmpty()) {
+                inputMid = args[i];
+            }
+        }
+        if (inputMid.isEmpty())
+            return cliError(QStringLiteral("INVALID_ARGUMENTS"),
+                            QStringLiteral("Missing input MIDI path for 'export'."), asJson, 2);
+
+        NoteModel model;
+        QString err;
+        if (!model.loadMidiFile(inputMid, &err))
+            return cliError(QStringLiteral("MIDI_READ_ERROR"), err, asJson, 1);
+
+        const QString finalOut = outputPath.isEmpty() ? inputMid : outputPath;
+        if (!outputPath.isEmpty() && !model.saveMidiAtomic(finalOut, &err))
+            return cliError(QStringLiteral("MIDI_WRITE_ERROR"), err, asJson, 1);
+
+        if (openAfter && !exporter->launchInTarget(finalOut, targetId, &err))
+            return cliError(QStringLiteral("LAUNCH_ERROR"), err, asJson, 1);
+
+        QJsonObject obj;
+        obj.insert(QStringLiteral("ok"), true);
+        obj.insert(QStringLiteral("output"), finalOut);
+        obj.insert(QStringLiteral("notes_count"), model.count());
+        obj.insert(QStringLiteral("bpm"), model.bpm());
+        obj.insert(QStringLiteral("opened"), openAfter);
+        if (asJson)
+            return {0, jsonString(obj), {}};
+        return {0, QStringLiteral("Exported %1 notes to %2\n").arg(model.count()).arg(finalOut), {}};
+    }
+
+    return cliError(QStringLiteral("INVALID_ARGUMENTS"),
+                    QStringLiteral("Unknown command '%1'. Run 'omakord --help'.").arg(cmd),
+                    asJson, 2);
+}
+
+Backend::Backend(WorkerClient *worker, ExportManager *exporter, FilePicker *filePicker, QObject *parent)
+    : QObject(parent),
+      m_worker(worker ? worker : new WorkerClient({}, {}, {}, this)),
+      m_exporter(exporter ? exporter : new ExportManager({}, {}, this)),
+      m_filePicker(filePicker ? filePicker : new PortalFilePicker(this)),
+      m_reducedMotion(!qEnvironmentVariableIsEmpty("OMAKORD_REDUCED_MOTION")) {
+    if (!m_worker->parent())
+        m_worker->setParent(this);
+    if (!m_exporter->parent())
+        m_exporter->setParent(this);
+    if (!m_filePicker->parent())
+        m_filePicker->setParent(this);
+
+    m_statusText = tr("Ready");
+
+    connect(&m_noteModel, &NoteModel::changed, this, &Backend::updateChordTelemetry);
+    connect(&m_noteModel, &NoteModel::bpmChanged, this, &Backend::bpmChanged);
+    connect(&m_noteModel, &NoteModel::dirtyChanged, this, &Backend::dirtyChanged);
+    connect(m_exporter, &ExportManager::changed, this, &Backend::exportTargetsChanged);
+    connect(m_worker, &WorkerClient::busyChanged, this, &Backend::busyChanged);
+
+    connect(m_worker, &WorkerClient::statusFinished, this, [this](const WorkerStatusResult &res) {
+        m_workerReady = res.ok && res.ready;
+        m_missingDependencies = res.missing;
+        if (!res.ok) {
+            if (!m_missingDependencies.contains(QStringLiteral("omakord-worker")))
+                m_missingDependencies.prepend(QStringLiteral("omakord-worker"));
+            setErrorMessage(res.error);
+            setStatusText(tr("Worker unavailable"));
+        } else if (!res.ready) {
+            setStatusText(tr("Worker setup required (%1)").arg(m_missingDependencies.join(QStringLiteral(", "))));
+        } else {
+            setStatusText(tr("AI worker ready"));
+        }
+        emit workerStatusChanged();
+    });
+
+    connect(m_worker, &WorkerClient::setupFinished, this, [this](const WorkerGenericResult &res) {
+        if (!res.ok) {
+            setErrorMessage(res.error);
+            setStatusText(tr("Setup failed"));
+            return;
+        }
+        clearError();
+        setStatusText(tr("Model setup complete"));
+        triggerPulse(QStringLiteral("setup"));
+        checkWorkerStatus();
+    });
+
+    connect(m_worker, &WorkerClient::transcribeFinished, this, [this](const WorkerTranscribeResult &res) {
+        if (!res.ok) {
+            setErrorMessage(res.error);
+            setStatusText(tr("Transcription failed"));
+            return;
+        }
+        clearError();
+        m_noteModel.setBpm(res.bpm);
+        m_noteModel.setNotes(res.notes, /*pushUndo=*/true, /*markAsDirty=*/true);
+        m_lastExportPath = res.midiPath;
+        setPlayhead(0.0);
+        setStatusText(tr("Transcribed %1 notes (%2)").arg(res.notes.size()).arg(res.engine));
+        triggerPulse(QStringLiteral("transcribe"));
+    });
+
+    m_playTimer.setInterval(33);
+    connect(&m_playTimer, &QTimer::timeout, this, [this] {
+        const double maxDur = std::max(4.0, m_noteModel.duration());
+        double next = m_playhead + 0.033;
+        if (next > maxDur)
+            next = 0.0;
+        setPlayhead(next);
+    });
+}
+
+QVariantList Backend::exportTargets() const {
+    return m_exporter ? m_exporter->targetsVariant() : QVariantList{};
+}
+
+QString Backend::defaultExportTarget() const {
+    return m_exporter ? m_exporter->defaultTargetId() : QString{};
+}
+
+void Backend::setActiveView(int view) {
+    const int clamped = qBound(static_cast<int>(PianoRoll), view, static_cast<int>(Harmoniser));
+    if (clamped == m_activeView)
+        return;
+    m_activeView = clamped;
+    emit activeViewChanged();
+    triggerPulse(QStringLiteral("view"));
+}
+
+void Backend::toggleSplitView() {
+    m_splitView = !m_splitView;
+    emit splitViewChanged();
+    triggerPulse(QStringLiteral("split"));
+}
+
+void Backend::togglePlay() {
+    m_playing = !m_playing;
+    if (m_playing) {
+        m_playTimer.start();
+        setStatusText(tr("Playing"));
+    } else {
+        m_playTimer.stop();
+        setStatusText(tr("Paused"));
+    }
+    emit playingChanged();
+}
+
+void Backend::toggleRecord() {
+    m_recording = !m_recording;
+    emit recordingChanged();
+    triggerPulse(QStringLiteral("capture"));
+    if (m_recording) {
+        setStatusText(tr("PipeWire capture armed (connects in M1-C)"));
+    } else {
+        setStatusText(tr("Capture stopped"));
+    }
+}
+
+void Backend::setPlayhead(double seconds) {
+    const double clamped = std::max(0.0, seconds);
+    if (qFuzzyCompare(clamped + 1.0, m_playhead + 1.0))
+        return;
+    m_playhead = clamped;
+    emit playheadChanged();
+    updateChordTelemetry();
+}
+
+void Backend::setBpm(double bpm) {
+    m_noteModel.setBpm(bpm);
+}
+
+void Backend::setKeySignature(const QString &key) {
+    if (key == m_keySignature)
+        return;
+    m_keySignature = key;
+    emit keySignatureChanged();
+}
+
+void Backend::setTuning(const QString &tuning) {
+    if (tuning == m_tuning)
+        return;
+    m_tuning = tuning;
+    emit tuningChanged();
+}
+
+void Backend::setReducedMotion(bool enabled) {
+    if (m_reducedMotion == enabled)
+        return;
+    m_reducedMotion = enabled;
+    emit reducedMotionChanged();
+}
+
+void Backend::toggleReducedMotion() {
+    setReducedMotion(!m_reducedMotion);
+}
+
+void Backend::openFileDialog() {
+    const QList<FilePicker::Filter> filters = {
+        {tr("Audio & MIDI"), {"*.mid", "*.midi", "*.wav", "*.mp3", "*.flac", "*.ogg"}},
+        {tr("MIDI files"), {"*.mid", "*.midi"}},
+        {tr("Audio files"), {"*.wav", "*.mp3", "*.flac", "*.ogg"}},
+    };
+    m_filePicker->openFile(tr("Open Audio or MIDI"), filters, [this](const QString &path) {
+        if (!path.isEmpty())
+            openFile(path);
+    });
+}
+
+void Backend::openFile(const QString &path) {
+    QString localPath = path;
+    if (localPath.startsWith(QStringLiteral("file://")))
+        localPath = QUrl(localPath).toLocalFile();
+
+    const QFileInfo fi(localPath);
+    if (!fi.exists()) {
+        setErrorMessage(tr("File not found: %1").arg(localPath));
+        return;
+    }
+
+    clearError();
+    m_sourceName = fi.fileName();
+    emit sourceNameChanged();
+
+    const QString suffix = fi.suffix().toLower();
+    if (suffix == QLatin1String("mid") || suffix == QLatin1String("midi")) {
+        QString err;
+        if (!m_noteModel.loadMidiFile(localPath, &err)) {
+            setErrorMessage(err);
+            return;
+        }
+        m_lastExportPath = localPath;
+        setPlayhead(0.0);
+        setStatusText(tr("Loaded %1").arg(fi.fileName()));
+        triggerPulse(QStringLiteral("load"));
+        return;
+    }
+
+    // Audio files are sent to the AI transcription worker.
+    const QString outDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                           + QStringLiteral("/omakord-transcribe");
+    QDir().mkpath(outDir);
+    const QString outMid = QDir(outDir).filePath(fi.completeBaseName() + QStringLiteral(".mid"));
+    setStatusText(tr("Transcribing %1...").arg(fi.fileName()));
+    triggerPulse(QStringLiteral("transcribe-start"));
+    m_worker->transcribeAsync(localPath, outMid);
+}
+
+void Backend::exportMidiDialog() {
+    const QList<FilePicker::Filter> filters = {
+        {tr("MIDI files"), {"*.mid"}},
+    };
+    const QString suggested = QFileInfo(m_sourceName).completeBaseName() + QStringLiteral(".mid");
+    m_filePicker->saveFile(tr("Export MIDI"), suggested, filters, [this](const QString &path) {
+        if (path.isEmpty())
+            return;
+        QString targetPath = path;
+        if (!targetPath.endsWith(QStringLiteral(".mid"), Qt::CaseInsensitive))
+            targetPath += QStringLiteral(".mid");
+        QString err;
+        if (!m_noteModel.saveMidiAtomic(targetPath, &err)) {
+            setErrorMessage(err);
+            return;
+        }
+        clearError();
+        m_lastExportPath = targetPath;
+        setStatusText(tr("Exported %1").arg(QFileInfo(targetPath).fileName()));
+        triggerPulse(QStringLiteral("export"));
+    });
+}
+
+void Backend::exportAndOpenInTarget(const QString &targetId) {
+    QString err;
+    const QUrl url = m_exporter->prepareDragUrl(m_noteModel, {}, QFileInfo(m_sourceName).completeBaseName(), &err);
+    if (!url.isLocalFile()) {
+        setErrorMessage(err);
+        return;
+    }
+    if (!m_exporter->launchInTarget(url.toLocalFile(), targetId, &err)) {
+        setErrorMessage(err);
+        return;
+    }
+    clearError();
+    setStatusText(tr("Opened MIDI in %1").arg(targetId.isEmpty() ? defaultExportTarget() : targetId));
+}
+
+QString Backend::prepareDragMidiPath() {
+    QString err;
+    const QUrl url = m_exporter->prepareDragUrl(m_noteModel, {}, QFileInfo(m_sourceName).completeBaseName(), &err);
+    if (!url.isValid()) {
+        setErrorMessage(err);
+        return {};
+    }
+    return url.toString();
+}
+
+void Backend::setDefaultExportTarget(const QString &targetId) {
+    if (!m_exporter)
+        return;
+    m_exporter->setDefaultTargetId(targetId);
+    m_exporter->saveConfig();
+}
+
+void Backend::checkWorkerStatus() {
+    if (m_worker)
+        m_worker->checkStatusAsync();
+}
+
+void Backend::runWorkerSetup() {
+    if (!m_worker)
+        return;
+    clearError();
+    setStatusText(tr("Installing Basic Pitch model..."));
+    m_worker->runSetupAsync();
+}
+
+void Backend::clearError() {
+    setErrorMessage({});
+}
+
+void Backend::requestQuit() {
+    if (hasUnsavedChanges()) {
+        emit quitConfirmationRequested();
+        return;
+    }
+    QCoreApplication::quit();
+}
+
+void Backend::forceQuit() {
+    QCoreApplication::quit();
+}
+
+void Backend::setStatusText(const QString &text) {
+    if (text == m_statusText)
+        return;
+    m_statusText = text;
+    emit statusTextChanged();
+}
+
+void Backend::setErrorMessage(const QString &text) {
+    if (text == m_errorMessage)
+        return;
+    m_errorMessage = text;
+    emit errorMessageChanged();
+}
+
+void Backend::updateChordTelemetry() {
+    QVector<int> activePitches;
+    const auto &allNotes = m_noteModel.notes();
+    for (const auto &n : allNotes) {
+        if (m_playhead >= n.start - 0.01 && m_playhead <= n.end + 0.01)
+            activePitches.append(n.pitch);
+    }
+    // If paused at 0 and nothing starts at 0, inspect the earliest note cluster.
+    if (activePitches.isEmpty() && !m_playing && !allNotes.isEmpty()) {
+        const double firstStart = allNotes.first().start;
+        for (const auto &n : allNotes) {
+            if (n.start <= firstStart + 0.05)
+                activePitches.append(n.pitch);
+        }
+    }
+
+    const QString chord = NoteModel::detectChordFromPitches(activePitches);
+    const QString degree = computeDegree(chord);
+    if (chord != m_currentChord) {
+        m_currentChord = chord;
+        emit currentChordChanged();
+        if (chord != QLatin1String("---"))
+            triggerPulse(QStringLiteral("chord"));
+    }
+    if (degree != m_currentDegree) {
+        m_currentDegree = degree;
+        emit currentDegreeChanged();
+    }
+}
+
+void Backend::triggerPulse(const QString &reason) {
+    emit glitchPulse(reason);
+}

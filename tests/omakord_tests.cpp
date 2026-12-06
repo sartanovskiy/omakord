@@ -282,8 +282,8 @@ private slots:
         QTemporaryDir dir;
         const QString binDir = dir.filePath("bin");
         QVERIFY(QDir().mkpath(binDir));
-        for (const QString &name : {"reaper", "mscore", "xdg-open"}) {
-            const QString exe = binDir + "/" + name;
+        for (const char *name : {"reaper", "mscore", "xdg-open"}) {
+            const QString exe = binDir + "/" + QLatin1String(name);
             writeFile(exe, "#!/bin/sh\nexit 0\n");
             QVERIFY(QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
         }
