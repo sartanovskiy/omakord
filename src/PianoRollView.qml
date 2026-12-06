@@ -31,6 +31,17 @@ Item {
         return names[p % 12] + (Math.floor(p / 12) - 1)
     }
 
+    function isLivePitch(pitch) {
+        const live = backend.liveNotes
+        if (!live || live.length === 0)
+            return false
+        for (let i = 0; i < live.length; ++i) {
+            if (live[i] === pitch)
+                return true
+        }
+        return false
+    }
+
     function requestRepaint() {
         revision += 1
         gridCanvas.requestPaint()
@@ -46,6 +57,7 @@ Item {
     Connections {
         target: backend
         function onPlayheadChanged() { gridCanvas.requestPaint() }
+        function onLiveNotesChanged() { root.requestRepaint() }
     }
 
     Connections {
@@ -225,7 +237,8 @@ Item {
                         const row = root.maxPitch - p
                         const ry = row * root.rowHeight
                         const black = root.isBlackKey(p)
-                        ctx.fillStyle = black ? theme.background : theme.surface
+                        const live = root.isLivePitch(p)
+                        ctx.fillStyle = live ? theme.accent : (black ? theme.background : theme.surface)
                         ctx.fillRect(0, ry, width, root.rowHeight)
 
                         ctx.strokeStyle = theme.border
@@ -235,8 +248,9 @@ Item {
                         ctx.lineTo(width, ry + root.rowHeight - 0.5)
                         ctx.stroke()
 
-                        if (p % 12 === 0 || p === root.hoveredPitch) {
-                            ctx.fillStyle = p === root.hoveredPitch ? theme.accent : theme.foreground
+                        if (live || p % 12 === 0 || p === root.hoveredPitch) {
+                            ctx.fillStyle = live ? theme.accentForeground
+                                                 : (p === root.hoveredPitch ? theme.accent : theme.foreground)
                             ctx.fillText(root.pitchName(p), 6, ry + root.rowHeight - 4)
                         }
                     }
@@ -273,11 +287,20 @@ Item {
                         ctx.fillStyle = theme.background
                         ctx.fillRect(0, 0, width, height)
 
-                        // Horizontal pitch lanes (1px telemetry grid)
+                        // Horizontal pitch lanes (1px telemetry grid + live MIDI highlight)
                         for (let p = root.maxPitch; p >= root.minPitch; --p) {
                             const row = root.maxPitch - p
                             const ry = row * root.rowHeight
-                            if (root.isBlackKey(p)) {
+                            const live = root.isLivePitch(p)
+                            if (live) {
+                                ctx.save()
+                                ctx.fillStyle = theme.accent
+                                ctx.globalAlpha = 0.16
+                                ctx.fillRect(0, ry, width, root.rowHeight)
+                                ctx.globalAlpha = 0.9
+                                ctx.fillRect(0, ry, 3, root.rowHeight)
+                                ctx.restore()
+                            } else if (root.isBlackKey(p)) {
                                 ctx.fillStyle = Qt.rgba(1, 1, 1, 0.025)
                                 ctx.fillRect(0, ry, width, root.rowHeight)
                             }

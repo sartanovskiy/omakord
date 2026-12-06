@@ -11,10 +11,13 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "audiocapture.h"
 #include "backend.h"
 #include "exportmanager.h"
 #include "filepicker.h"
+#include "midiengine.h"
 #include "notemodel.h"
+#include "synthplayer.h"
 #include "theme.h"
 #include "translator.h"
 #include "workerclient.h"
@@ -378,6 +381,12 @@ private slots:
         QCOMPARE(statusObj.value("ok").toBool(), true);
         QCOMPARE(statusObj.value("ready").toBool(), true);
         QVERIFY(statusObj.contains("targets"));
+        QVERIFY(statusObj.value("audio_capture").isObject());
+        QVERIFY(statusObj.value("audio_capture").toObject().contains("ready"));
+        QVERIFY(statusObj.value("midi_engine").isObject());
+        QVERIFY(statusObj.value("midi_engine").toObject().contains("ready"));
+        QVERIFY(statusObj.value("soundfont").isObject());
+        QVERIFY(statusObj.value("soundfont").toObject().contains("ready"));
 
         const auto trRes = runCli({"transcribe", "/tmp/in.wav", "--output", dir.filePath("t.mid"), "--json"}, &worker, &exporter);
         QCOMPARE(trRes.exitCode, 0);
@@ -411,6 +420,249 @@ private slots:
         QCOMPARE(setupRes.exitCode, 0);
         const auto setupObj = QJsonDocument::fromJson(setupRes.stdoutText.toUtf8()).object();
         QCOMPARE(setupObj.value("ok").toBool(), true);
+    }
+
+    void audioCaptureRecordsWithFakeScriptAndReportsErrors() {
+        QTemporaryDir dir;
+        const QString outDir = dir.filePath("captures");
+        const QString fakePwRecord = dir.filePath("fake-pw-record.sh");
+        writeFile(fakePwRecord,
+                  "#!/bin/sh\n"
+                  "OUT=\"\"\n"
+                  "for arg in \"$@\"; do OUT=\"$arg\"; done\n"
+                  "printf 'RIFF$\\000\\000\\000WAVEfmt \\020\\000\\000\\000\\001\\000\\002\\000\\104\\254\\000\\000\\020\\261\\002\\000\\004\\000\\020\\000data\\004\\000\\000\\000\\000\\000\\000\\000' > \"$OUT\"\n"
+                  "trap 'exit 1' TERM INT\n"
+                  "sleep 5 &\n"
+                  "wait $!\n");
+        QVERIFY(QFile::setPermissions(fakePwRecord, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        AudioCapture capture(fakePwRecord, outDir);
+        QVERIFY(!capture.recording());
+        QCOMPARE(capture.elapsedSeconds(), 0.0);
+
+        QSignalSpy recSpy(&capture, &AudioCapture::recordingChanged);
+        QSignalSpy finishedSpy(&capture, &AudioCapture::captureFinished);
+        QSignalSpy errorSpy(&capture, &AudioCapture::errorOccurred);
+
+        QVERIFY(capture.start());
+        QVERIFY(capture.recording());
+        QVERIFY(recSpy.count() >= 1);
+        QTRY_VERIFY(capture.elapsedSeconds() > 0.0);
+
+        capture.stop();
+        QTRY_COMPARE(finishedSpy.count(), 1);
+        QVERIFY(!capture.recording());
+        QCOMPARE(errorSpy.count(), 0);
+        const QString wavPath = finishedSpy.at(0).at(0).toString();
+        QVERIFY(QFileInfo::exists(wavPath));
+        QVERIFY(QFileInfo(wavPath).size() > 0);
+
+        // Non-zero unexpected exit reports actionable error.
+        const QString failingScript = dir.filePath("fail-pw-record.sh");
+        writeFile(failingScript, "#!/bin/sh\necho 'pipewire daemon unavailable' >&2\nexit 2\n");
+        QVERIFY(QFile::setPermissions(failingScript, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        AudioCapture failingCapture(failingScript, outDir);
+        QSignalSpy failFinishedSpy(&failingCapture, &AudioCapture::captureFinished);
+        QSignalSpy failErrorSpy(&failingCapture, &AudioCapture::errorOccurred);
+        QVERIFY(failingCapture.start());
+        QTRY_COMPARE(failErrorSpy.count(), 1);
+        QCOMPARE(failFinishedSpy.count(), 0);
+        QVERIFY(!failingCapture.recording());
+        QVERIFY(failErrorSpy.at(0).at(0).toString().contains("pipewire", Qt::CaseInsensitive));
+
+        // Missing binary reports explicit error immediately.
+        AudioCapture missingCapture("/nonexistent/pw-record-bin", outDir);
+        QSignalSpy missingErrorSpy(&missingCapture, &AudioCapture::errorOccurred);
+        QVERIFY(!missingCapture.start());
+        QCOMPARE(missingErrorSpy.count(), 1);
+        QVERIFY(missingErrorSpy.at(0).at(0).toString().contains("pw-record", Qt::CaseInsensitive));
+    }
+
+    void midiEngineTracksLiveNotesAndUpdatesChordTelemetry() {
+        // Offline/headless mode never crashes and reports unavailable gracefully.
+        MidiEngine offline(false);
+        QVERIFY(!offline.available());
+        QVERIFY(!offline.statusMessage().isEmpty());
+        QVERIFY(!offline.sendNoteOn(60, 100, 0));
+        QVERIFY(!offline.sendNoteOff(60, 0));
+
+        // Hardware open also never crashes regardless of /dev/snd/seq state.
+        MidiEngine probed(true);
+        QVERIFY(!probed.statusMessage().isEmpty());
+
+        QTemporaryDir dir;
+        auto *midi = new MidiEngine(false);
+        Backend backend(new WorkerClient("/nonexistent/worker"),
+                        new ExportManager(dir.filePath("cfg.json"), {}),
+                        new FakeFilePicker(),
+                        new AudioCapture("/nonexistent/pw-record", dir.path()),
+                        midi,
+                        new SynthPlayer("/nonexistent/fluidsynth", {}, {dir.path()}, dir.filePath("cfg.json")));
+
+        QSignalSpy pitchesSpy(midi, &MidiEngine::activePitchesChanged);
+        QSignalSpy noteOnSpy(midi, &MidiEngine::noteOn);
+        QSignalSpy noteOffSpy(midi, &MidiEngine::noteOff);
+        QSignalSpy liveNotesSpy(&backend, &Backend::liveNotesChanged);
+        QSignalSpy pulseSpy(&backend, &Backend::glitchPulse);
+
+        midi->injectTestNoteOn(60, 100);
+        midi->injectTestNoteOn(64, 96);
+        midi->injectTestNoteOn(67, 110);
+
+        QCOMPARE(noteOnSpy.count(), 3);
+        QCOMPARE(midi->activePitches(), (QVector<int>{60, 64, 67}));
+        QCOMPARE(backend.liveNotes().size(), 3);
+        QCOMPARE(backend.currentChord(), QStringLiteral("C"));
+        QCOMPARE(backend.currentDegree(), QStringLiteral("I"));
+        QVERIFY(liveNotesSpy.count() >= 3);
+        QVERIFY(pulseSpy.count() >= 1);
+
+        // Switching third from E4 (64) to Eb4 (63) updates chord to C minor.
+        midi->injectTestNoteOff(64);
+        midi->injectTestNoteOn(63, 100);
+        QCOMPARE(noteOffSpy.count(), 1);
+        QCOMPARE(backend.currentChord(), QStringLiteral("Cm"));
+        QCOMPARE(backend.currentDegree(), QStringLiteral("i"));
+
+        midi->injectTestNoteOff(60);
+        midi->injectTestNoteOff(63);
+        midi->injectTestNoteOff(67);
+        QVERIFY(midi->activePitches().isEmpty());
+        QVERIFY(backend.liveNotes().isEmpty());
+    }
+
+    void synthPlayerFindsSoundFontAndReportsMissing() {
+        QTemporaryDir dir;
+        const QString emptyDir = dir.filePath("empty");
+        const QString sfDir = dir.filePath("soundfonts");
+        const QString museDir = dir.filePath("musescore/sound");
+        QVERIFY(QDir().mkpath(emptyDir));
+        QVERIFY(QDir().mkpath(sfDir + "/nested"));
+        QVERIFY(QDir().mkpath(museDir));
+
+        const QString sf2Path = sfDir + "/nested/GeneralUser.sf2";
+        const QString sf3Path = museDir + "/MS_Basic.sf3";
+        writeFile(sf2Path, "RIFF....sfbk");
+        writeFile(sf3Path, "RIFF....sfbk");
+
+        QVERIFY(SynthPlayer::findSoundFont({emptyDir}).isEmpty());
+        QCOMPARE(SynthPlayer::findSoundFont({emptyDir, sfDir, museDir}), sf2Path);
+        QCOMPARE(SynthPlayer::findSoundFont({emptyDir, museDir}), sf3Path);
+
+        const QString midPath = dir.filePath("clip.mid");
+        {
+            NoteModel seed;
+            seed.addNote(60, 0.0, 0.4, 100, 0);
+            QVERIFY(seed.saveMidiAtomic(midPath));
+        }
+
+        const QString fakeFluid = dir.filePath("fake-fluidsynth.sh");
+        const QString argsLog = dir.filePath("fluid-args.txt");
+        writeFile(fakeFluid,
+                  "#!/bin/sh\n"
+                  "printf '%s\\n' \"$@\" > '" + argsLog.toUtf8() + "'\n"
+                  "trap 'exit 0' TERM INT\n"
+                  "sleep 5 &\n"
+                  "wait $!\n");
+        QVERIFY(QFile::setPermissions(fakeFluid, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        // Temporarily clear OMAKORD_SOUNDFONT so missing SoundFont path is deterministic.
+        const QByteArray savedEnv = qgetenv("OMAKORD_SOUNDFONT");
+        qunsetenv("OMAKORD_SOUNDFONT");
+
+        SynthPlayer noSfPlayer(fakeFluid, {}, {emptyDir}, dir.filePath("missing-cfg.json"));
+        QVERIFY(!noSfPlayer.ready());
+        QSignalSpy noSfErr(&noSfPlayer, &SynthPlayer::errorOccurred);
+        QVERIFY(!noSfPlayer.playMidiFile(midPath, 1.0));
+        QCOMPARE(noSfErr.count(), 1);
+        QCOMPARE(noSfErr.at(0).at(0).toString(),
+                 QStringLiteral("No SoundFont found. Install 'soundfont-fluid' or set OMAKORD_SOUNDFONT."));
+
+        // Missing fluidsynth binary reports explicit actionable error.
+        SynthPlayer noBinPlayer("/nonexistent/fluidsynth-bin", sf2Path, {sfDir}, dir.filePath("missing-cfg.json"));
+        QVERIFY(!noBinPlayer.ready());
+        QSignalSpy noBinErr(&noBinPlayer, &SynthPlayer::errorOccurred);
+        QVERIFY(!noBinPlayer.playMidiFile(midPath, 1.0));
+        QCOMPARE(noBinErr.count(), 1);
+        QVERIFY(noBinErr.at(0).at(0).toString().contains("FluidSynth", Qt::CaseInsensitive));
+
+        // Valid fake fluidsynth + SoundFont starts, invokes `-ni <sf> <mid>`, and stops cleanly.
+        SynthPlayer okPlayer(fakeFluid, {}, {sfDir}, dir.filePath("missing-cfg.json"));
+        QVERIFY(okPlayer.ready());
+        QCOMPARE(okPlayer.soundFontPath(), sf2Path);
+        QVERIFY(okPlayer.playMidiFile(midPath, 2.0));
+        QVERIFY(okPlayer.playing());
+        QTRY_VERIFY(QFileInfo::exists(argsLog));
+        okPlayer.stop();
+        QTRY_VERIFY(!okPlayer.playing());
+
+        QFile logFile(argsLog);
+        QVERIFY(logFile.open(QIODevice::ReadOnly));
+        const QString logged = QString::fromUtf8(logFile.readAll());
+        QVERIFY(logged.contains("-ni"));
+        QVERIFY(logged.contains(sf2Path));
+        QVERIFY(logged.contains(midPath));
+
+        if (!savedEnv.isNull())
+            qputenv("OMAKORD_SOUNDFONT", savedEnv);
+    }
+
+    void backendCaptureAutoTranscribesAndPlayStartsSynth() {
+        QTemporaryDir dir;
+        const QString fakePw = dir.filePath("fake-pw-record.sh");
+        writeFile(fakePw,
+                  "#!/bin/sh\n"
+                  "OUT=\"\"\n"
+                  "for arg in \"$@\"; do OUT=\"$arg\"; done\n"
+                  "printf 'RIFFdata' > \"$OUT\"\n"
+                  "trap 'exit 1' TERM INT\n"
+                  "sleep 5 &\n"
+                  "wait $!\n");
+        QVERIFY(QFile::setPermissions(fakePw, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QString fakeWorker = dir.filePath("fake-worker.sh");
+        writeFile(fakeWorker,
+                  "#!/bin/sh\n"
+                  "case \"$1\" in\n"
+                  "  transcribe)\n"
+                  "    echo '{\"ok\":true,\"engine\":\"basic-pitch\",\"duration_sec\":1.0,\"bpm\":120.0,\"midi_path\":\"/tmp/cap.mid\",\"notes\":[{\"pitch\":60,\"start\":0.0,\"end\":0.5,\"velocity\":100},{\"pitch\":64,\"start\":0.0,\"end\":0.5,\"velocity\":100},{\"pitch\":67,\"start\":0.0,\"end\":0.5,\"velocity\":100}]}'\n"
+                  "    ;;\n"
+                  "  *)\n"
+                  "    echo '{\"ok\":true,\"ready\":true,\"data_dir\":\"/tmp/d\",\"engines\":[],\"missing\":[]}'\n"
+                  "    ;;\n"
+                  "esac\n");
+        QVERIFY(QFile::setPermissions(fakeWorker, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QString sfPath = dir.filePath("test.sf2");
+        writeFile(sfPath, "RIFF....sfbk");
+        const QString fakeFluid = dir.filePath("fake-fluid.sh");
+        writeFile(fakeFluid, "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 5 &\nwait $!\n");
+        QVERIFY(QFile::setPermissions(fakeFluid, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        Backend backend(new WorkerClient(fakeWorker),
+                        new ExportManager(dir.filePath("cfg.json"), {}),
+                        new FakeFilePicker(),
+                        new AudioCapture(fakePw, dir.filePath("cap")),
+                        new MidiEngine(false),
+                        new SynthPlayer(fakeFluid, sfPath, {dir.path()}, dir.filePath("cfg.json")));
+
+        QSignalSpy pulseSpy(&backend, &Backend::glitchPulse);
+
+        backend.toggleRecord();
+        QVERIFY(backend.recording());
+        QTRY_VERIFY(backend.captureElapsed() > 0.0);
+
+        backend.toggleRecord();
+        QTRY_VERIFY(!backend.recording());
+        QTRY_COMPARE(backend.noteModel()->count(), 3);
+        QCOMPARE(backend.currentChord(), QStringLiteral("C"));
+        QVERIFY(pulseSpy.count() >= 2);
+
+        backend.togglePlay();
+        QVERIFY(backend.playing());
+        backend.togglePlay();
+        QTRY_VERIFY(!backend.playing());
     }
 
     void mainQmlLoadsCleanlyOffscreen() {

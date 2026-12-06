@@ -234,7 +234,12 @@ ApplicationWindow {
                                 opacity: backend.recording ? 1.0 : 0.45
                             }
                             Label {
-                                text: qsTr("Capture")
+                                text: {
+                                    const _lang = translator.language
+                                    return backend.recording
+                                        ? qsTr("Stop") + " " + backend.captureElapsed.toLocaleString(Qt.locale(), 'f', 1) + "s"
+                                        : qsTr("Capture")
+                                }
                                 font.family: "Monospace"
                                 font.pixelSize: 11
                                 color: backend.recording ? theme.color(1) : theme.foreground
