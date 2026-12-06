@@ -42,6 +42,7 @@ QString findWorkerProjectDir() {
         QDir::currentPath() + QStringLiteral("/worker"),
         QCoreApplication::applicationDirPath() + QStringLiteral("/../worker"),
         QCoreApplication::applicationDirPath() + QStringLiteral("/worker"),
+        QStringLiteral("/usr/share/omakord/worker"),
     };
     for (const QString &dir : candidates) {
         if (QFileInfo::exists(dir + QStringLiteral("/pyproject.toml")))

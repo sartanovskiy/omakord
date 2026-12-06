@@ -25,6 +25,7 @@ bool isHeadlessCliCommand(int argc, char *argv[]) {
         || first == QLatin1String("-v")
         || first == QLatin1String("status")
         || first == QLatin1String("transcribe")
+        || first == QLatin1String("chords")
         || first == QLatin1String("export")
         || first == QLatin1String("setup");
 }

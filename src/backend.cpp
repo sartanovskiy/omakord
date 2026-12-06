@@ -60,6 +60,8 @@ QString helpText() {
         "  omakord setup [--engine <id>] [--json]      Install/verify AI worker model weights\n"
         "  omakord transcribe <audio> [--output <mid>] [--engine <id>] [--json]\n"
         "                                              Transcribe audio file to MIDI\n"
+        "  omakord chords <input.mid> [--at <sec>] [--json]\n"
+        "                                              Analyze chord at timestamp in a MIDI file\n"
         "  omakord export <input.mid> [--output <path>] [--target <id>] [--open] [--json]\n"
         "                                              Normalize/export MIDI and optionally open in DAW\n"
         "  omakord --help | --version\n");
@@ -250,6 +252,54 @@ CliResult runCli(const QStringList &args, WorkerClient *injectedWorker, ExportMa
         if (asJson)
             return {0, jsonString(obj), {}};
         return {0, QStringLiteral("Exported %1 notes to %2\n").arg(model.count()).arg(finalOut), {}};
+    }
+
+    if (cmd == QLatin1String("chords")) {
+        QString inputMid;
+        double atSec = -1.0;
+        for (int i = 1; i < args.size(); ++i) {
+            if (args[i] == QLatin1String("--at") && i + 1 < args.size()) {
+                bool ok = false;
+                atSec = args[++i].toDouble(&ok);
+                if (!ok || atSec < 0.0)
+                    return cliError(QStringLiteral("INVALID_ARGUMENTS"),
+                                    QStringLiteral("Invalid --at timestamp."), asJson, 2);
+            } else if (!args[i].startsWith(QLatin1String("--")) && inputMid.isEmpty()) {
+                inputMid = args[i];
+            }
+        }
+        if (inputMid.isEmpty())
+            return cliError(QStringLiteral("INVALID_ARGUMENTS"),
+                            QStringLiteral("Missing MIDI file path."), asJson, 2);
+
+        NoteModel model;
+        QString err;
+        if (!model.loadMidiFile(inputMid, &err))
+            return cliError(QStringLiteral("MIDI_READ_ERROR"), err, asJson, 1);
+
+        if (atSec < 0.0) {
+            const auto &notes = model.notes();
+            atSec = notes.isEmpty() ? 0.0 : notes.first().start;
+        }
+        QVector<int> activePitches;
+        for (const auto &n : model.notes()) {
+            if (n.start <= atSec && n.end >= atSec)
+                activePitches.append(n.pitch);
+        }
+        const QString chord = NoteModel::detectChordFromPitches(activePitches);
+        const QString degree = computeDegree(chord);
+
+        QJsonObject obj;
+        obj.insert(QStringLiteral("ok"), true);
+        obj.insert(QStringLiteral("input"), inputMid);
+        obj.insert(QStringLiteral("at_sec"), atSec);
+        obj.insert(QStringLiteral("chord"), chord);
+        obj.insert(QStringLiteral("degree"), degree);
+        obj.insert(QStringLiteral("notes_count"), model.count());
+        obj.insert(QStringLiteral("bpm"), model.bpm());
+        if (asJson)
+            return {0, jsonString(obj), {}};
+        return {0, QStringLiteral("%1 (%2) @ %3s\n").arg(chord, degree).arg(atSec, 0, 'f', 2), {}};
     }
 
     return cliError(QStringLiteral("INVALID_ARGUMENTS"),

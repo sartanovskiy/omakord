@@ -5,7 +5,14 @@ pkgdesc='Open-source Linux/Omarchy desktop music workbench with AI audio-to-MIDI
 arch=('x86_64' 'aarch64')
 url='https://github.com/sartanovskiy/omakord'
 license=('MIT')
-depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'xdg-desktop-portal')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'xdg-desktop-portal' 'uv' 'ffmpeg')
+optdepends=(
+  'fluidsynth: built-in MIDI playback'
+  'yt-dlp: URL audio ingestion'
+  'pipewire: system audio capture'
+  'reaper: DAW integration'
+  'musescore: notation integration'
+)
 makedepends=('gcc' 'make')
 source=()
 sha256sums=()
@@ -21,4 +28,11 @@ package() {
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$startdir/omakord.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/omakord.svg"
   install -Dm644 "$startdir/omakord.desktop" "$pkgdir/usr/share/applications/omakord.desktop"
+  if [ -d worker ]; then
+    install -dm755 "$pkgdir/usr/share/omakord/worker"
+    install -Dm644 worker/pyproject.toml "$pkgdir/usr/share/omakord/worker/pyproject.toml"
+    [ -f worker/uv.lock ] && install -Dm644 worker/uv.lock "$pkgdir/usr/share/omakord/worker/uv.lock"
+    cp -r worker/src "$pkgdir/usr/share/omakord/worker/src"
+    find "$pkgdir/usr/share/omakord/worker" -type d -name '__pycache__' -exec rm -rf {} +
+  fi
 }

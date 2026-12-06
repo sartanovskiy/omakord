@@ -390,6 +390,8 @@ private slots:
         {
             NoteModel seed;
             seed.addNote(60, 0.0, 0.5, 100, 0);
+            seed.addNote(64, 0.0, 0.5, 100, 0);
+            seed.addNote(67, 0.0, 0.5, 100, 0);
             QVERIFY(seed.saveMidiAtomic(srcMid));
         }
         const auto expRes = runCli({"export", srcMid, "--output", dstMid, "--json"}, &worker, &exporter);
@@ -397,6 +399,13 @@ private slots:
         const auto expObj = QJsonDocument::fromJson(expRes.stdoutText.toUtf8()).object();
         QCOMPARE(expObj.value("ok").toBool(), true);
         QVERIFY(QFileInfo::exists(dstMid));
+
+        const auto chordsRes = runCli({"chords", srcMid, "--at", "0.1", "--json"}, &worker, &exporter);
+        QCOMPARE(chordsRes.exitCode, 0);
+        const auto chordsObj = QJsonDocument::fromJson(chordsRes.stdoutText.toUtf8()).object();
+        QCOMPARE(chordsObj.value("ok").toBool(), true);
+        QCOMPARE(chordsObj.value("chord").toString(), QStringLiteral("C"));
+        QCOMPARE(chordsObj.value("degree").toString(), QStringLiteral("I"));
 
         const auto setupRes = runCli({"setup", "--json"}, &worker, &exporter);
         QCOMPARE(setupRes.exitCode, 0);
