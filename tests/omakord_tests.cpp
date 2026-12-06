@@ -11,10 +11,15 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <cmath>
+#include <cstdint>
+#include <QtEndian>
+
 #include "audiocapture.h"
 #include "backend.h"
 #include "exportmanager.h"
 #include "filepicker.h"
+#include "liveanalyzer.h"
 #include "midiengine.h"
 #include "notemodel.h"
 #include "synthplayer.h"
@@ -387,6 +392,8 @@ private slots:
         QVERIFY(statusObj.value("midi_engine").toObject().contains("ready"));
         QVERIFY(statusObj.value("soundfont").isObject());
         QVERIFY(statusObj.value("soundfont").toObject().contains("ready"));
+        QVERIFY(statusObj.contains("playback_ready"));
+        QVERIFY(statusObj.contains("synth_engine"));
 
         const auto trRes = runCli({"transcribe", "/tmp/in.wav", "--output", dir.filePath("t.mid"), "--json"}, &worker, &exporter);
         QCOMPARE(trRes.exitCode, 0);
@@ -422,31 +429,97 @@ private slots:
         QCOMPARE(setupObj.value("ok").toBool(), true);
     }
 
+    void liveAnalyzerDetectsChordsAndChroma() {
+        constexpr int sr = 22050;
+        auto makeTriad = [&](double f1, double f2, double f3, double seconds) {
+            const int n = static_cast<int>(sr * seconds);
+            QVector<float> samples(n);
+            constexpr double twoPi = 6.28318530717958647692;
+            for (int i = 0; i < n; ++i) {
+                const double t = static_cast<double>(i) / sr;
+                samples[i] = static_cast<float>(
+                    0.28 * std::sin(twoPi * f1 * t)
+                    + 0.28 * std::sin(twoPi * f2 * t)
+                    + 0.28 * std::sin(twoPi * f3 * t));
+            }
+            return samples;
+        };
+
+        LiveAnalyzer analyzer(sr);
+        QSignalSpy telemetrySpy(&analyzer, &LiveAnalyzer::telemetryUpdated);
+
+        // C-major triad: C4 (261.63), E4 (329.63), G4 (392.00)
+        analyzer.processPcmSamples(makeTriad(261.63, 329.63, 392.00, 0.40), sr);
+        QVERIFY(telemetrySpy.count() >= 1);
+        QCOMPARE(analyzer.chord(), QStringLiteral("C"));
+        QCOMPARE(analyzer.degree(), QStringLiteral("I"));
+        QVERIFY(analyzer.level() > 0.1);
+        QCOMPARE(analyzer.waveform().size(), 48);
+        QCOMPARE(analyzer.chroma().size(), 12);
+        QVERIFY(analyzer.chroma().at(0).toDouble() > 0.7); // C
+        QVERIFY(analyzer.chroma().at(4).toDouble() > 0.7); // E
+        QVERIFY(analyzer.chroma().at(7).toDouble() > 0.7); // G
+        QVERIFY(analyzer.chroma().at(1).toDouble() < 0.3); // C#
+        QVERIFY(!analyzer.activePitches().isEmpty());
+
+        // A-minor triad: A3 (220.00), C4 (261.63), E4 (329.63)
+        analyzer.processPcmSamples(makeTriad(220.00, 261.63, 329.63, 0.45), sr);
+        QCOMPARE(analyzer.chord(), QStringLiteral("Am"));
+        QCOMPARE(analyzer.degree(), QStringLiteral("vi"));
+        QVERIFY(analyzer.chroma().at(9).toDouble() > 0.7); // A
+        QVERIFY(analyzer.chroma().at(0).toDouble() > 0.7); // C
+        QVERIFY(analyzer.chroma().at(4).toDouble() > 0.7); // E
+
+        analyzer.reset();
+        QCOMPARE(analyzer.chord(), QStringLiteral("---"));
+        QCOMPARE(analyzer.level(), 0.0);
+    }
+
     void audioCaptureRecordsWithFakeScriptAndReportsErrors() {
         QTemporaryDir dir;
         const QString outDir = dir.filePath("captures");
-        const QString fakePwRecord = dir.filePath("fake-pw-record.sh");
-        writeFile(fakePwRecord,
+
+        // Pre-generate 0.4s of raw s16le 22050Hz mono C-major triad PCM.
+        constexpr int sr = 22050;
+        const int numSamples = static_cast<int>(sr * 0.40);
+        QByteArray rawPcm;
+        rawPcm.resize(numSamples * 2);
+        constexpr double twoPi = 6.28318530717958647692;
+        auto *pcmPtr = reinterpret_cast<qint16 *>(rawPcm.data());
+        for (int i = 0; i < numSamples; ++i) {
+            const double t = static_cast<double>(i) / sr;
+            const double s = 0.28 * std::sin(twoPi * 261.63 * t)
+                           + 0.28 * std::sin(twoPi * 329.63 * t)
+                           + 0.28 * std::sin(twoPi * 392.00 * t);
+            pcmPtr[i] = qToLittleEndian<qint16>(static_cast<qint16>(s * 32767.0));
+        }
+        const QString pcmPath = dir.filePath("triad.pcm");
+        writeFile(pcmPath, rawPcm);
+
+        const QString fakePwCat = dir.filePath("fake-pw-cat.sh");
+        writeFile(fakePwCat,
                   "#!/bin/sh\n"
-                  "OUT=\"\"\n"
-                  "for arg in \"$@\"; do OUT=\"$arg\"; done\n"
-                  "printf 'RIFF$\\000\\000\\000WAVEfmt \\020\\000\\000\\000\\001\\000\\002\\000\\104\\254\\000\\000\\020\\261\\002\\000\\004\\000\\020\\000data\\004\\000\\000\\000\\000\\000\\000\\000' > \"$OUT\"\n"
+                  "cat '" + pcmPath.toUtf8() + "'\n"
                   "trap 'exit 1' TERM INT\n"
                   "sleep 5 &\n"
                   "wait $!\n");
-        QVERIFY(QFile::setPermissions(fakePwRecord, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        QVERIFY(QFile::setPermissions(fakePwCat, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
 
-        AudioCapture capture(fakePwRecord, outDir);
+        AudioCapture capture(fakePwCat, outDir);
         QVERIFY(!capture.recording());
         QCOMPARE(capture.elapsedSeconds(), 0.0);
 
         QSignalSpy recSpy(&capture, &AudioCapture::recordingChanged);
+        QSignalSpy liveSpy(&capture, &AudioCapture::liveAnalysisUpdated);
         QSignalSpy finishedSpy(&capture, &AudioCapture::captureFinished);
         QSignalSpy errorSpy(&capture, &AudioCapture::errorOccurred);
 
         QVERIFY(capture.start());
         QVERIFY(capture.recording());
         QVERIFY(recSpy.count() >= 1);
+        QTRY_VERIFY(liveSpy.count() >= 1);
+        QTRY_COMPARE(capture.analyzer()->chord(), QStringLiteral("C"));
+        QVERIFY(capture.analyzer()->level() > 0.1);
         QTRY_VERIFY(capture.elapsedSeconds() > 0.0);
 
         capture.stop();
@@ -455,10 +528,23 @@ private slots:
         QCOMPARE(errorSpy.count(), 0);
         const QString wavPath = finishedSpy.at(0).at(0).toString();
         QVERIFY(QFileInfo::exists(wavPath));
-        QVERIFY(QFileInfo(wavPath).size() > 0);
+
+        // Verify valid RIFF/WAVE header with exact patched sizes.
+        QFile wavFile(wavPath);
+        QVERIFY(wavFile.open(QIODevice::ReadOnly));
+        const QByteArray wavBytes = wavFile.readAll();
+        QCOMPARE(wavBytes.size(), 44 + rawPcm.size());
+        QCOMPARE(wavBytes.mid(0, 4), QByteArray("RIFF"));
+        QCOMPARE(wavBytes.mid(8, 4), QByteArray("WAVE"));
+        QCOMPARE(wavBytes.mid(12, 4), QByteArray("fmt "));
+        QCOMPARE(wavBytes.mid(36, 4), QByteArray("data"));
+        const quint32 riffSize = readU32LE(wavBytes, 4);
+        const quint32 dataSize = readU32LE(wavBytes, 40);
+        QCOMPARE(dataSize, static_cast<quint32>(rawPcm.size()));
+        QCOMPARE(riffSize, static_cast<quint32>(36 + rawPcm.size()));
 
         // Non-zero unexpected exit reports actionable error.
-        const QString failingScript = dir.filePath("fail-pw-record.sh");
+        const QString failingScript = dir.filePath("fail-pw-cat.sh");
         writeFile(failingScript, "#!/bin/sh\necho 'pipewire daemon unavailable' >&2\nexit 2\n");
         QVERIFY(QFile::setPermissions(failingScript, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
 
@@ -472,11 +558,11 @@ private slots:
         QVERIFY(failErrorSpy.at(0).at(0).toString().contains("pipewire", Qt::CaseInsensitive));
 
         // Missing binary reports explicit error immediately.
-        AudioCapture missingCapture("/nonexistent/pw-record-bin", outDir);
+        AudioCapture missingCapture("/nonexistent/pw-cat-bin", outDir);
         QSignalSpy missingErrorSpy(&missingCapture, &AudioCapture::errorOccurred);
         QVERIFY(!missingCapture.start());
         QCOMPARE(missingErrorSpy.count(), 1);
-        QVERIFY(missingErrorSpy.at(0).at(0).toString().contains("pw-record", Qt::CaseInsensitive));
+        QVERIFY(missingErrorSpy.at(0).at(0).toString().contains("pw-cat", Qt::CaseInsensitive));
     }
 
     void midiEngineTracksLiveNotesAndUpdatesChordTelemetry() {
@@ -571,25 +657,89 @@ private slots:
         const QByteArray savedEnv = qgetenv("OMAKORD_SOUNDFONT");
         qunsetenv("OMAKORD_SOUNDFONT");
 
-        SynthPlayer noSfPlayer(fakeFluid, {}, {emptyDir}, dir.filePath("missing-cfg.json"));
-        QVERIFY(!noSfPlayer.ready());
-        QSignalSpy noSfErr(&noSfPlayer, &SynthPlayer::errorOccurred);
-        QVERIFY(!noSfPlayer.playMidiFile(midPath, 1.0));
+        // When SoundFont AND pw-play are both missing, SynthPlayer reports unavailable cleanly.
+        SynthPlayer noSfNoPwPlayer(fakeFluid, {}, {emptyDir}, dir.filePath("missing-cfg.json"), nullptr, "/nonexistent/pw-play");
+        QVERIFY(!noSfNoPwPlayer.ready());
+        QCOMPARE(noSfNoPwPlayer.engineName(), QStringLiteral("Unavailable"));
+        QSignalSpy noSfErr(&noSfNoPwPlayer, &SynthPlayer::errorOccurred);
+        QVERIFY(!noSfNoPwPlayer.playMidiFile(midPath, 1.0));
         QCOMPARE(noSfErr.count(), 1);
-        QCOMPARE(noSfErr.at(0).at(0).toString(),
-                 QStringLiteral("No SoundFont found. Install 'soundfont-fluid' or set OMAKORD_SOUNDFONT."));
 
-        // Missing fluidsynth binary reports explicit actionable error.
-        SynthPlayer noBinPlayer("/nonexistent/fluidsynth-bin", sf2Path, {sfDir}, dir.filePath("missing-cfg.json"));
+        // Missing fluidsynth AND pw-play reports explicit actionable error.
+        SynthPlayer noBinPlayer("/nonexistent/fluidsynth-bin", sf2Path, {sfDir}, dir.filePath("missing-cfg.json"), nullptr, "/nonexistent/pw-play");
         QVERIFY(!noBinPlayer.ready());
         QSignalSpy noBinErr(&noBinPlayer, &SynthPlayer::errorOccurred);
         QVERIFY(!noBinPlayer.playMidiFile(midPath, 1.0));
         QCOMPARE(noBinErr.count(), 1);
-        QVERIFY(noBinErr.at(0).at(0).toString().contains("FluidSynth", Qt::CaseInsensitive));
+
+        // Built-in Synth: renders valid stereo 44.1kHz RIFF WAV without any SoundFont and plays via pw-play.
+        NoteModel model;
+        model.addNote(60, 0.0, 0.4, 100, 0);
+        model.addNote(64, 0.0, 0.4, 96, 0);
+        model.addNote(67, 0.0, 0.4, 104, 0);
+
+        const QByteArray wavFull = SynthPlayer::renderNotesToWav(model.notes(), 0.0);
+        QVERIFY(wavFull.size() > 44);
+        QCOMPARE(wavFull.mid(0, 4), QByteArray("RIFF"));
+        QCOMPARE(wavFull.mid(8, 4), QByteArray("WAVE"));
+        QCOMPARE(wavFull.mid(12, 4), QByteArray("fmt "));
+        QCOMPARE(wavFull.mid(36, 4), QByteArray("data"));
+        const quint16 channels = readU16LE(wavFull, 22);
+        const quint32 sampleRate = readU32LE(wavFull, 24);
+        const quint32 dataSize = readU32LE(wavFull, 40);
+        QCOMPARE(channels, static_cast<quint16>(2));
+        QCOMPARE(sampleRate, static_cast<quint32>(44100));
+        QCOMPARE(dataSize, static_cast<quint32>(wavFull.size() - 44));
+
+        // Verify audio is non-silent.
+        bool hasNonZeroSample = false;
+        const auto *samples = reinterpret_cast<const qint16 *>(wavFull.constData() + 44);
+        const int sampleCount = static_cast<int>(dataSize / 2);
+        for (int i = 0; i < sampleCount; ++i) {
+            if (samples[i] != 0) {
+                hasNonZeroSample = true;
+                break;
+            }
+        }
+        QVERIFY(hasNonZeroSample);
+
+        // Rendering from mid-clip playhead produces shorter audio.
+        const QByteArray wavSliced = SynthPlayer::renderNotesToWav(model.notes(), 0.2);
+        QVERIFY(wavSliced.size() > 44);
+        QVERIFY(wavSliced.size() < wavFull.size());
+
+        // Fake pw-play verifies Built-in Synth playback without any SoundFont.
+        const QString fakePwPlay = dir.filePath("fake-pw-play.sh");
+        const QString pwPlayLog = dir.filePath("pw-play-args.txt");
+        writeFile(fakePwPlay,
+                  "#!/bin/sh\n"
+                  "WAV=\"$1\"\n"
+                  "if [ ! -s \"$WAV\" ]; then echo 'missing wav' >&2; exit 2; fi\n"
+                  "head -c 4 \"$WAV\" > '" + pwPlayLog.toUtf8() + "'\n"
+                  "printf ':%s\\n' \"$WAV\" >> '" + pwPlayLog.toUtf8() + "'\n"
+                  "exit 0\n");
+        QVERIFY(QFile::setPermissions(fakePwPlay, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        SynthPlayer builtInPlayer("/nonexistent/fluidsynth", {}, {emptyDir}, dir.filePath("missing-cfg.json"), nullptr, fakePwPlay);
+        QVERIFY(builtInPlayer.ready());
+        QCOMPARE(builtInPlayer.engineName(), QStringLiteral("Built-in Synth"));
+        QSignalSpy finishedSpy(&builtInPlayer, &SynthPlayer::playbackFinished);
+        QSignalSpy builtInErrSpy(&builtInPlayer, &SynthPlayer::errorOccurred);
+        QVERIFY(builtInPlayer.playNotes(model.notes(), 0.0));
+        QVERIFY(builtInPlayer.playing());
+        QTRY_COMPARE(finishedSpy.count(), 1);
+        QVERIFY(!builtInPlayer.playing());
+        QCOMPARE(builtInErrSpy.count(), 0);
+
+        QFile pwLogFile(pwPlayLog);
+        QVERIFY(pwLogFile.open(QIODevice::ReadOnly));
+        const QString pwLogged = QString::fromUtf8(pwLogFile.readAll());
+        QVERIFY(pwLogged.startsWith(QStringLiteral("RIFF:")));
 
         // Valid fake fluidsynth + SoundFont starts, invokes `-ni <sf> <mid>`, and stops cleanly.
-        SynthPlayer okPlayer(fakeFluid, {}, {sfDir}, dir.filePath("missing-cfg.json"));
+        SynthPlayer okPlayer(fakeFluid, {}, {sfDir}, dir.filePath("missing-cfg.json"), nullptr, fakePwPlay);
         QVERIFY(okPlayer.ready());
+        QCOMPARE(okPlayer.engineName(), QStringLiteral("FluidSynth"));
         QCOMPARE(okPlayer.soundFontPath(), sf2Path);
         QVERIFY(okPlayer.playMidiFile(midPath, 2.0));
         QVERIFY(okPlayer.playing());
@@ -610,12 +760,27 @@ private slots:
 
     void backendCaptureAutoTranscribesAndPlayStartsSynth() {
         QTemporaryDir dir;
-        const QString fakePw = dir.filePath("fake-pw-record.sh");
+        // Generate raw s16le 22050Hz mono C-major triad PCM for streaming capture.
+        constexpr int sr = 22050;
+        const int numSamples = static_cast<int>(sr * 0.40);
+        QByteArray rawPcm;
+        rawPcm.resize(numSamples * 2);
+        constexpr double twoPi = 6.28318530717958647692;
+        auto *pcmPtr = reinterpret_cast<qint16 *>(rawPcm.data());
+        for (int i = 0; i < numSamples; ++i) {
+            const double t = static_cast<double>(i) / sr;
+            const double s = 0.28 * std::sin(twoPi * 261.63 * t)
+                           + 0.28 * std::sin(twoPi * 329.63 * t)
+                           + 0.28 * std::sin(twoPi * 392.00 * t);
+            pcmPtr[i] = qToLittleEndian<qint16>(static_cast<qint16>(s * 32767.0));
+        }
+        const QString pcmPath = dir.filePath("stream.pcm");
+        writeFile(pcmPath, rawPcm);
+
+        const QString fakePw = dir.filePath("fake-pw-cat.sh");
         writeFile(fakePw,
                   "#!/bin/sh\n"
-                  "OUT=\"\"\n"
-                  "for arg in \"$@\"; do OUT=\"$arg\"; done\n"
-                  "printf 'RIFFdata' > \"$OUT\"\n"
+                  "cat '" + pcmPath.toUtf8() + "'\n"
                   "trap 'exit 1' TERM INT\n"
                   "sleep 5 &\n"
                   "wait $!\n");
@@ -634,23 +799,24 @@ private slots:
                   "esac\n");
         QVERIFY(QFile::setPermissions(fakeWorker, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
 
-        const QString sfPath = dir.filePath("test.sf2");
-        writeFile(sfPath, "RIFF....sfbk");
-        const QString fakeFluid = dir.filePath("fake-fluid.sh");
-        writeFile(fakeFluid, "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 5 &\nwait $!\n");
-        QVERIFY(QFile::setPermissions(fakeFluid, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const QString fakePwPlay = dir.filePath("fake-pw-play.sh");
+        writeFile(fakePwPlay, "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 5 &\nwait $!\n");
+        QVERIFY(QFile::setPermissions(fakePwPlay, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
 
         Backend backend(new WorkerClient(fakeWorker),
                         new ExportManager(dir.filePath("cfg.json"), {}),
                         new FakeFilePicker(),
                         new AudioCapture(fakePw, dir.filePath("cap")),
                         new MidiEngine(false),
-                        new SynthPlayer(fakeFluid, sfPath, {dir.path()}, dir.filePath("cfg.json")));
+                        new SynthPlayer("/nonexistent/fluidsynth", {}, {dir.path()}, dir.filePath("cfg.json"), nullptr, fakePwPlay));
 
         QSignalSpy pulseSpy(&backend, &Backend::glitchPulse);
 
         backend.toggleRecord();
         QVERIFY(backend.recording());
+        QTRY_VERIFY(backend.liveLevel() > 0.1);
+        QTRY_COMPARE(backend.liveChord(), QStringLiteral("C"));
+        QTRY_VERIFY(!backend.chordHistory().isEmpty());
         QTRY_VERIFY(backend.captureElapsed() > 0.0);
 
         backend.toggleRecord();
@@ -659,6 +825,7 @@ private slots:
         QCOMPARE(backend.currentChord(), QStringLiteral("C"));
         QVERIFY(pulseSpy.count() >= 2);
 
+        QCOMPARE(backend.synthEngine(), QStringLiteral("Built-in Synth"));
         backend.togglePlay();
         QVERIFY(backend.playing());
         backend.togglePlay();
@@ -684,6 +851,24 @@ private slots:
     }
 
 private:
+    static quint16 readU16LE(const QByteArray &data, int offset) {
+        if (offset < 0 || offset + 2 > data.size())
+            return 0;
+        const auto b0 = static_cast<quint16>(static_cast<uchar>(data.at(offset)));
+        const auto b1 = static_cast<quint16>(static_cast<uchar>(data.at(offset + 1)));
+        return static_cast<quint16>(b0 | (b1 << 8));
+    }
+
+    static quint32 readU32LE(const QByteArray &data, int offset) {
+        if (offset < 0 || offset + 4 > data.size())
+            return 0;
+        const auto b0 = static_cast<quint32>(static_cast<uchar>(data.at(offset)));
+        const auto b1 = static_cast<quint32>(static_cast<uchar>(data.at(offset + 1)));
+        const auto b2 = static_cast<quint32>(static_cast<uchar>(data.at(offset + 2)));
+        const auto b3 = static_cast<quint32>(static_cast<uchar>(data.at(offset + 3)));
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
     static void writeFile(const QString &path, const QByteArray &contents) {
         QFile file(path);
         QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));

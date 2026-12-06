@@ -1,6 +1,7 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file alias="LiveMonitorPanel.qml">LiveMonitorPanel.qml</file>
         <file alias="PianoRollView.qml">PianoRollView.qml</file>
         <file alias="TelemetryBar.qml">TelemetryBar.qml</file>
         <file alias="ShortcutsOverlay.qml">ShortcutsOverlay.qml</file>

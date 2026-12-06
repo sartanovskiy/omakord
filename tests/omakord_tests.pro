@@ -1,5 +1,6 @@
 QT += core gui qml quick quickcontrols2 testlib dbus
 CONFIG += c++17 testcase
+QMAKE_CXXFLAGS += -Wall -Wextra
 TARGET = omakord_tests
 TEMPLATE = app
 LIBS += -lasound
@@ -11,6 +12,7 @@ HEADERS += \
     ../src/backend.h \
     ../src/exportmanager.h \
     ../src/filepicker.h \
+    ../src/liveanalyzer.h \
     ../src/midiengine.h \
     ../src/notemodel.h \
     ../src/portalfilepicker.h \
@@ -24,6 +26,7 @@ SOURCES += \
     ../src/audiocapture.cpp \
     ../src/backend.cpp \
     ../src/exportmanager.cpp \
+    ../src/liveanalyzer.cpp \
     ../src/midiengine.cpp \
     ../src/notemodel.cpp \
     ../src/portalfilepicker.cpp \

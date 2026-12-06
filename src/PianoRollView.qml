@@ -417,12 +417,14 @@ Item {
 
                         if (hitIndex >= 0) {
                             backend.setPlayhead(notes[hitIndex].start)
+                            backend.previewNote(notes[hitIndex].pitch, notes[hitIndex].velocity)
                         } else {
                             // Insert note snapped to eighth-beat grid at pointer location.
                             const step = (60.0 / Math.max(20.0, backend.bpm)) / 2.0
                             const snapped = Math.floor(timeSec / step) * step
                             backend.noteModel.addNote(pitch, snapped, snapped + step, 100, 0)
                             backend.setPlayhead(snapped)
+                            backend.previewNote(pitch, 100)
                         }
                     }
                     onWheel: function(wheel) {

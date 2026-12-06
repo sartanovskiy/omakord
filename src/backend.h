@@ -56,7 +56,16 @@ class Backend : public QObject {
     Q_PROPERTY(bool midiAvailable READ midiAvailable NOTIFY midiStatusChanged)
     Q_PROPERTY(QString midiStatus READ midiStatus NOTIFY midiStatusChanged)
     Q_PROPERTY(bool synthReady READ synthReady NOTIFY synthStatusChanged)
+    Q_PROPERTY(QString synthEngine READ synthEngine NOTIFY synthStatusChanged)
     Q_PROPERTY(QString soundFontPath READ soundFontPath NOTIFY synthStatusChanged)
+    Q_PROPERTY(bool captureAvailable READ captureAvailable CONSTANT)
+    Q_PROPERTY(double liveLevel READ liveLevel NOTIFY liveTelemetryChanged)
+    Q_PROPERTY(QVariantList liveWaveform READ liveWaveform NOTIFY liveTelemetryChanged)
+    Q_PROPERTY(QVariantList liveChroma READ liveChroma NOTIFY liveTelemetryChanged)
+    Q_PROPERTY(QString liveChord READ liveChord NOTIFY liveTelemetryChanged)
+    Q_PROPERTY(QString liveDegree READ liveDegree NOTIFY liveTelemetryChanged)
+    Q_PROPERTY(QVariantList chordHistory READ chordHistory NOTIFY chordHistoryChanged)
+    Q_PROPERTY(QString activeNotesText READ activeNotesText NOTIFY activeNotesChanged)
 
 public:
     enum ViewMode {
@@ -106,7 +115,16 @@ public:
     bool midiAvailable() const { return m_midiEngine && m_midiEngine->available(); }
     QString midiStatus() const { return m_midiEngine ? m_midiEngine->statusMessage() : QString(); }
     bool synthReady() const { return m_synthPlayer && m_synthPlayer->ready(); }
+    QString synthEngine() const { return m_synthPlayer ? m_synthPlayer->engineName() : QStringLiteral("Unavailable"); }
     QString soundFontPath() const { return m_synthPlayer ? m_synthPlayer->soundFontPath() : QString(); }
+    bool captureAvailable() const { return m_audioCapture && m_audioCapture->available(); }
+    double liveLevel() const { return m_liveLevel; }
+    QVariantList liveWaveform() const { return m_liveWaveform; }
+    QVariantList liveChroma() const { return m_liveChroma; }
+    QString liveChord() const { return m_liveChord; }
+    QString liveDegree() const { return m_liveDegree; }
+    QVariantList chordHistory() const { return m_chordHistory; }
+    QString activeNotesText() const;
 
     Q_INVOKABLE void setActiveView(int view);
     Q_INVOKABLE void toggleSplitView();
@@ -129,6 +147,8 @@ public:
     Q_INVOKABLE void checkWorkerStatus();
     Q_INVOKABLE void runWorkerSetup();
     Q_INVOKABLE void clearError();
+    Q_INVOKABLE void clearChordHistory();
+    Q_INVOKABLE void previewNote(int pitch, int velocity = 100);
     Q_INVOKABLE void requestQuit();
     Q_INVOKABLE void forceQuit();
 
@@ -155,6 +175,9 @@ signals:
     void liveNotesChanged();
     void midiStatusChanged();
     void synthStatusChanged();
+    void liveTelemetryChanged();
+    void chordHistoryChanged();
+    void activeNotesChanged();
     void glitchPulse(const QString &reason);
     void quitConfirmationRequested();
 
@@ -162,6 +185,9 @@ private:
     void setStatusText(const QString &text);
     void setErrorMessage(const QString &text);
     void updateChordTelemetry();
+    void updatePlaybackTelemetry(double seconds);
+    void resetLiveTelemetry();
+    void appendChordHistory(const QString &chord, const QString &degree, double timeSec, const QVector<int> &pitches);
     void triggerPulse(const QString &reason);
     void updateMirroredMidiNotes(double seconds);
     void stopMirroredMidiNotes();
@@ -180,11 +206,19 @@ private:
     bool m_recording = false;
     double m_playhead = 0.0;
     QVector<int> m_livePitches;
+    QVector<int> m_audioLivePitches;
     QSet<QPair<int, int>> m_mirroredMidiNotes;
     QString m_keySignature = QStringLiteral("C maj");
     QString m_tuning = QStringLiteral("12-EDO");
     QString m_currentChord = QStringLiteral("---");
     QString m_currentDegree = QStringLiteral("--");
+    double m_liveLevel = 0.0;
+    QVariantList m_liveWaveform;
+    QVariantList m_liveChroma;
+    QString m_liveChord = QStringLiteral("---");
+    QString m_liveDegree = QStringLiteral("--");
+    QVariantList m_chordHistory;
+    QString m_lastHistoryChord;
     QString m_sourceName = QStringLiteral("Untitled");
     QString m_statusText;
     QString m_errorMessage;
