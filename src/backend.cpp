@@ -6,9 +6,11 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QUrl>
 
@@ -119,12 +121,49 @@ CliResult runCli(const QStringList &args, WorkerClient *injectedWorker, ExportMa
             workerObj.insert(QStringLiteral("code"), ws.errorCode);
         }
 
+        const QString pwBinary = AudioCapture::findRecorderBinary();
+        const bool captureReady = !pwBinary.isEmpty();
+        QJsonObject captureObj;
+        captureObj.insert(QStringLiteral("ready"), captureReady);
+        captureObj.insert(QStringLiteral("binary"), pwBinary);
+        if (!captureReady) {
+            captureObj.insert(QStringLiteral("error"),
+                              QStringLiteral("pw-record not found. Install 'pipewire' (pipewire-audio) to capture system audio."));
+        }
+
+        MidiEngine midiProbe(true);
+        QJsonObject midiObj;
+        midiObj.insert(QStringLiteral("ready"), midiProbe.available());
+        midiObj.insert(QStringLiteral("client"), midiProbe.clientName());
+        midiObj.insert(QStringLiteral("client_id"), midiProbe.clientId());
+        midiObj.insert(QStringLiteral("in_port"), midiProbe.inPortId());
+        midiObj.insert(QStringLiteral("out_port"), midiProbe.outPortId());
+        midiObj.insert(QStringLiteral("status"), midiProbe.statusMessage());
+
+        const QString fluidBinary = SynthPlayer::findFluidSynthBinary();
+        const QString sfPath = SynthPlayer::resolveSoundFont();
+        const bool sfReady = !fluidBinary.isEmpty() && !sfPath.isEmpty();
+        QJsonObject sfObj;
+        sfObj.insert(QStringLiteral("ready"), sfReady);
+        sfObj.insert(QStringLiteral("fluidsynth_ready"), !fluidBinary.isEmpty());
+        sfObj.insert(QStringLiteral("fluidsynth_binary"), fluidBinary);
+        sfObj.insert(QStringLiteral("path"), sfPath);
+        if (!sfReady) {
+            sfObj.insert(QStringLiteral("error"),
+                         fluidBinary.isEmpty()
+                             ? QStringLiteral("FluidSynth not found. Install 'fluidsynth' for MIDI playback.")
+                             : QStringLiteral("No SoundFont found. Install 'soundfont-fluid' or set OMAKORD_SOUNDFONT."));
+        }
+
         QJsonObject obj;
         obj.insert(QStringLiteral("ok"), true);
         obj.insert(QStringLiteral("app"), QStringLiteral("omakord"));
         obj.insert(QStringLiteral("version"), QStringLiteral("0.1.0"));
         obj.insert(QStringLiteral("ready"), ws.ok && ws.ready);
         obj.insert(QStringLiteral("worker"), workerObj);
+        obj.insert(QStringLiteral("audio_capture"), captureObj);
+        obj.insert(QStringLiteral("midi_engine"), midiObj);
+        obj.insert(QStringLiteral("soundfont"), sfObj);
         obj.insert(QStringLiteral("missing"), QJsonArray::fromStringList(missing));
         obj.insert(QStringLiteral("targets"), targetsArr);
         obj.insert(QStringLiteral("default_target"), exporter->defaultTargetId());
@@ -137,6 +176,9 @@ CliResult runCli(const QStringList &args, WorkerClient *injectedWorker, ExportMa
         QString text = QStringLiteral("Omakord 0.1.0\nReady: %1\nDefault target: %2\n")
                            .arg((ws.ok && ws.ready) ? QStringLiteral("yes") : QStringLiteral("no"),
                                 exporter->defaultTargetId().isEmpty() ? QStringLiteral("none") : exporter->defaultTargetId());
+        text += QStringLiteral("Audio capture: %1\n").arg(captureReady ? pwBinary : QStringLiteral("missing (pw-record)"));
+        text += QStringLiteral("MIDI engine: %1\n").arg(midiProbe.statusMessage());
+        text += QStringLiteral("SoundFont: %1\n").arg(sfReady ? sfPath : sfObj.value(QStringLiteral("error")).toString());
         if (!missing.isEmpty())
             text += QStringLiteral("Missing: %1\n").arg(missing.join(QStringLiteral(", ")));
         if (!ws.ok && !ws.error.isEmpty())
@@ -307,11 +349,20 @@ CliResult runCli(const QStringList &args, WorkerClient *injectedWorker, ExportMa
                     asJson, 2);
 }
 
-Backend::Backend(WorkerClient *worker, ExportManager *exporter, FilePicker *filePicker, QObject *parent)
+Backend::Backend(WorkerClient *worker,
+                 ExportManager *exporter,
+                 FilePicker *filePicker,
+                 AudioCapture *audioCapture,
+                 MidiEngine *midiEngine,
+                 SynthPlayer *synthPlayer,
+                 QObject *parent)
     : QObject(parent),
       m_worker(worker ? worker : new WorkerClient({}, {}, {}, this)),
       m_exporter(exporter ? exporter : new ExportManager({}, {}, this)),
       m_filePicker(filePicker ? filePicker : new PortalFilePicker(this)),
+      m_audioCapture(audioCapture ? audioCapture : new AudioCapture({}, {}, this)),
+      m_midiEngine(midiEngine ? midiEngine : new MidiEngine(true, this)),
+      m_synthPlayer(synthPlayer ? synthPlayer : new SynthPlayer({}, {}, {}, {}, this)),
       m_reducedMotion(!qEnvironmentVariableIsEmpty("OMAKORD_REDUCED_MOTION")) {
     if (!m_worker->parent())
         m_worker->setParent(this);
@@ -319,6 +370,12 @@ Backend::Backend(WorkerClient *worker, ExportManager *exporter, FilePicker *file
         m_exporter->setParent(this);
     if (!m_filePicker->parent())
         m_filePicker->setParent(this);
+    if (!m_audioCapture->parent())
+        m_audioCapture->setParent(this);
+    if (!m_midiEngine->parent())
+        m_midiEngine->setParent(this);
+    if (!m_synthPlayer->parent())
+        m_synthPlayer->setParent(this);
 
     m_statusText = tr("Ready");
 
@@ -371,14 +428,82 @@ Backend::Backend(WorkerClient *worker, ExportManager *exporter, FilePicker *file
         triggerPulse(QStringLiteral("transcribe"));
     });
 
-    m_playTimer.setInterval(33);
-    connect(&m_playTimer, &QTimer::timeout, this, [this] {
-        const double maxDur = std::max(4.0, m_noteModel.duration());
-        double next = m_playhead + 0.033;
-        if (next > maxDur)
-            next = 0.0;
-        setPlayhead(next);
+    // PipeWire system audio capture -> automatic worker transcription.
+    connect(m_audioCapture, &AudioCapture::recordingChanged, this, [this] {
+        const bool rec = m_audioCapture->recording();
+        if (rec != m_recording) {
+            m_recording = rec;
+            emit recordingChanged();
+        }
     });
+    connect(m_audioCapture, &AudioCapture::elapsedSecondsChanged, this, &Backend::captureElapsedChanged);
+    connect(m_audioCapture, &AudioCapture::captureFinished, this, [this](const QString &wavPath) {
+        const QFileInfo fi(wavPath);
+        m_sourceName = fi.fileName();
+        emit sourceNameChanged();
+        triggerPulse(QStringLiteral("capture"));
+
+        const QString outDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                               + QStringLiteral("/omakord-transcribe");
+        QDir().mkpath(outDir);
+        const QString outMid = QDir(outDir).filePath(fi.completeBaseName() + QStringLiteral(".mid"));
+        setStatusText(tr("Transcribing capture..."));
+        m_worker->transcribeAsync(wavPath, outMid);
+    });
+    connect(m_audioCapture, &AudioCapture::errorOccurred, this, [this](const QString &message) {
+        setErrorMessage(message);
+        setStatusText(tr("Capture failed"));
+    });
+
+    // Live ALSA/PipeWire MIDI input -> chord telemetry + Piano Roll & TelemetryBar highlight.
+    connect(m_midiEngine, &MidiEngine::availabilityChanged, this, &Backend::midiStatusChanged);
+    connect(m_midiEngine, &MidiEngine::activePitchesChanged, this, [this](const QVector<int> &pitches) {
+        const bool addedNotes = pitches.size() > m_livePitches.size();
+        m_livePitches = pitches;
+        emit liveNotesChanged();
+
+        const QString previousChord = m_currentChord;
+        updateChordTelemetry();
+        if (!m_livePitches.isEmpty() && addedNotes && m_currentChord == previousChord)
+            triggerPulse(QStringLiteral("midi"));
+    });
+
+    // FluidSynth playback + live mirroring to virtual MIDI Out.
+    connect(m_synthPlayer, &SynthPlayer::soundFontChanged, this, &Backend::synthStatusChanged);
+    connect(m_synthPlayer, &SynthPlayer::playingChanged, this, [this] {
+        if (!m_synthPlayer->playing() && m_playing) {
+            stopMirroredMidiNotes();
+            m_playing = false;
+            emit playingChanged();
+        }
+    });
+    connect(m_synthPlayer, &SynthPlayer::playheadChanged, this, [this](double seconds) {
+        if (!m_playing)
+            return;
+        setPlayhead(seconds);
+        updateMirroredMidiNotes(seconds);
+    });
+    connect(m_synthPlayer, &SynthPlayer::playbackFinished, this, [this] {
+        stopMirroredMidiNotes();
+        if (m_playing) {
+            m_playing = false;
+            emit playingChanged();
+        }
+        setStatusText(tr("Ready"));
+    });
+    connect(m_synthPlayer, &SynthPlayer::errorOccurred, this, [this](const QString &message) {
+        stopMirroredMidiNotes();
+        if (m_playing) {
+            m_playing = false;
+            emit playingChanged();
+        }
+        setErrorMessage(message);
+        setStatusText(tr("Playback failed"));
+    });
+}
+
+Backend::~Backend() {
+    stopMirroredMidiNotes();
 }
 
 QVariantList Backend::exportTargets() const {
@@ -387,6 +512,24 @@ QVariantList Backend::exportTargets() const {
 
 QString Backend::defaultExportTarget() const {
     return m_exporter ? m_exporter->defaultTargetId() : QString{};
+}
+
+QVariantList Backend::liveNotes() const {
+    QVariantList list;
+    list.reserve(m_livePitches.size());
+    for (int pitch : m_livePitches)
+        list.append(pitch);
+    return list;
+}
+
+QString Backend::liveNotesText() const {
+    if (m_livePitches.isEmpty())
+        return {};
+    QStringList names;
+    names.reserve(m_livePitches.size());
+    for (int pitch : m_livePitches)
+        names.append(NoteModel::pitchToName(pitch));
+    return names.join(QLatin1Char(' '));
 }
 
 void Backend::setActiveView(int view) {
@@ -405,25 +548,60 @@ void Backend::toggleSplitView() {
 }
 
 void Backend::togglePlay() {
-    m_playing = !m_playing;
     if (m_playing) {
-        m_playTimer.start();
-        setStatusText(tr("Playing"));
-    } else {
-        m_playTimer.stop();
+        if (m_synthPlayer)
+            m_synthPlayer->stop();
+        stopMirroredMidiNotes();
+        m_playing = false;
+        emit playingChanged();
         setStatusText(tr("Paused"));
+        return;
     }
-    emit playingChanged();
+
+    if (m_noteModel.count() == 0) {
+        setStatusText(tr("No notes to play"));
+        return;
+    }
+
+    const QString playDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                            + QStringLiteral("/omakord-playback");
+    if (!QDir().mkpath(playDir)) {
+        setErrorMessage(tr("Could not create playback directory: %1").arg(playDir));
+        return;
+    }
+
+    const QString tempMid = QDir(playDir).filePath(QStringLiteral("playback.mid"));
+    QSaveFile file(tempMid);
+    const QByteArray midiBytes = m_noteModel.toMidiBytes();
+    if (!file.open(QIODevice::WriteOnly) || file.write(midiBytes) != midiBytes.size() || !file.commit()) {
+        file.cancelWriting();
+        setErrorMessage(tr("Could not prepare temporary MIDI file for playback."));
+        return;
+    }
+
+    clearError();
+    if (m_synthPlayer && m_synthPlayer->playMidiFile(tempMid, m_noteModel.duration())) {
+        m_playing = true;
+        emit playingChanged();
+        setStatusText(tr("Playing"));
+        updateMirroredMidiNotes(0.0);
+    }
 }
 
 void Backend::toggleRecord() {
-    m_recording = !m_recording;
-    emit recordingChanged();
-    triggerPulse(QStringLiteral("capture"));
-    if (m_recording) {
-        setStatusText(tr("PipeWire capture armed (connects in M1-C)"));
-    } else {
-        setStatusText(tr("Capture stopped"));
+    if (!m_audioCapture)
+        return;
+
+    if (m_audioCapture->recording()) {
+        setStatusText(tr("Stopping capture..."));
+        m_audioCapture->stop();
+        return;
+    }
+
+    clearError();
+    if (m_audioCapture->start()) {
+        setStatusText(tr("Recording system audio..."));
+        triggerPulse(QStringLiteral("capture"));
     }
 }
 
@@ -616,17 +794,22 @@ void Backend::setErrorMessage(const QString &text) {
 
 void Backend::updateChordTelemetry() {
     QVector<int> activePitches;
-    const auto &allNotes = m_noteModel.notes();
-    for (const auto &n : allNotes) {
-        if (m_playhead >= n.start - 0.01 && m_playhead <= n.end + 0.01)
-            activePitches.append(n.pitch);
-    }
-    // If paused at 0 and nothing starts at 0, inspect the earliest note cluster.
-    if (activePitches.isEmpty() && !m_playing && !allNotes.isEmpty()) {
-        const double firstStart = allNotes.first().start;
+    // Live MIDI input takes precedence over playhead notes while keys are held.
+    if (!m_livePitches.isEmpty()) {
+        activePitches = m_livePitches;
+    } else {
+        const auto &allNotes = m_noteModel.notes();
         for (const auto &n : allNotes) {
-            if (n.start <= firstStart + 0.05)
+            if (m_playhead >= n.start - 0.01 && m_playhead <= n.end + 0.01)
                 activePitches.append(n.pitch);
+        }
+        // If paused at 0 and nothing starts at 0, inspect the earliest note cluster.
+        if (activePitches.isEmpty() && !m_playing && !allNotes.isEmpty()) {
+            const double firstStart = allNotes.first().start;
+            for (const auto &n : allNotes) {
+                if (n.start <= firstStart + 0.05)
+                    activePitches.append(n.pitch);
+            }
         }
     }
 
@@ -646,4 +829,43 @@ void Backend::updateChordTelemetry() {
 
 void Backend::triggerPulse(const QString &reason) {
     emit glitchPulse(reason);
+}
+
+void Backend::updateMirroredMidiNotes(double seconds) {
+    if (!m_midiEngine || !m_midiEngine->available())
+        return;
+
+    QHash<QPair<int, int>, int> activeVelocities;
+    for (const auto &n : m_noteModel.notes()) {
+        if (seconds >= n.start && seconds < n.end) {
+            const QPair<int, int> key(n.channel, n.pitch);
+            activeVelocities.insert(key, n.velocity);
+        }
+    }
+
+    for (auto it = m_mirroredMidiNotes.begin(); it != m_mirroredMidiNotes.end();) {
+        if (!activeVelocities.contains(*it)) {
+            m_midiEngine->sendNoteOff(it->second, it->first);
+            it = m_mirroredMidiNotes.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (auto it = activeVelocities.cbegin(); it != activeVelocities.cend(); ++it) {
+        if (!m_mirroredMidiNotes.contains(it.key())) {
+            m_midiEngine->sendNoteOn(it.key().second, it.value(), it.key().first);
+            m_mirroredMidiNotes.insert(it.key());
+        }
+    }
+}
+
+void Backend::stopMirroredMidiNotes() {
+    if (!m_midiEngine || m_mirroredMidiNotes.isEmpty()) {
+        m_mirroredMidiNotes.clear();
+        return;
+    }
+    for (const auto &entry : m_mirroredMidiNotes)
+        m_midiEngine->sendNoteOff(entry.second, entry.first);
+    m_mirroredMidiNotes.clear();
 }

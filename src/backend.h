@@ -1,15 +1,21 @@
 #pragma once
 
+#include "audiocapture.h"
 #include "exportmanager.h"
 #include "filepicker.h"
+#include "midiengine.h"
 #include "notemodel.h"
+#include "synthplayer.h"
 #include "workerclient.h"
 
 #include <QObject>
+#include <QPair>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
 #include <QVariantList>
+#include <QVector>
 
 struct CliResult {
     int exitCode = 0;
@@ -44,6 +50,13 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList exportTargets READ exportTargets NOTIFY exportTargetsChanged)
     Q_PROPERTY(QString defaultExportTarget READ defaultExportTarget NOTIFY exportTargetsChanged)
     Q_PROPERTY(bool hasUnsavedChanges READ hasUnsavedChanges NOTIFY dirtyChanged)
+    Q_PROPERTY(double captureElapsed READ captureElapsed NOTIFY captureElapsedChanged)
+    Q_PROPERTY(QVariantList liveNotes READ liveNotes NOTIFY liveNotesChanged)
+    Q_PROPERTY(QString liveNotesText READ liveNotesText NOTIFY liveNotesChanged)
+    Q_PROPERTY(bool midiAvailable READ midiAvailable NOTIFY midiStatusChanged)
+    Q_PROPERTY(QString midiStatus READ midiStatus NOTIFY midiStatusChanged)
+    Q_PROPERTY(bool synthReady READ synthReady NOTIFY synthStatusChanged)
+    Q_PROPERTY(QString soundFontPath READ soundFontPath NOTIFY synthStatusChanged)
 
 public:
     enum ViewMode {
@@ -57,9 +70,16 @@ public:
     explicit Backend(WorkerClient *worker = nullptr,
                      ExportManager *exporter = nullptr,
                      FilePicker *filePicker = nullptr,
+                     AudioCapture *audioCapture = nullptr,
+                     MidiEngine *midiEngine = nullptr,
+                     SynthPlayer *synthPlayer = nullptr,
                      QObject *parent = nullptr);
+    ~Backend() override;
 
     NoteModel *noteModel() { return &m_noteModel; }
+    AudioCapture *audioCapture() const { return m_audioCapture; }
+    MidiEngine *midiEngine() const { return m_midiEngine; }
+    SynthPlayer *synthPlayer() const { return m_synthPlayer; }
     int activeView() const { return m_activeView; }
     bool splitView() const { return m_splitView; }
     bool playing() const { return m_playing; }
@@ -80,6 +100,13 @@ public:
     QVariantList exportTargets() const;
     QString defaultExportTarget() const;
     bool hasUnsavedChanges() const { return m_noteModel.dirty(); }
+    double captureElapsed() const { return m_audioCapture ? m_audioCapture->elapsedSeconds() : 0.0; }
+    QVariantList liveNotes() const;
+    QString liveNotesText() const;
+    bool midiAvailable() const { return m_midiEngine && m_midiEngine->available(); }
+    QString midiStatus() const { return m_midiEngine ? m_midiEngine->statusMessage() : QString(); }
+    bool synthReady() const { return m_synthPlayer && m_synthPlayer->ready(); }
+    QString soundFontPath() const { return m_synthPlayer ? m_synthPlayer->soundFontPath() : QString(); }
 
     Q_INVOKABLE void setActiveView(int view);
     Q_INVOKABLE void toggleSplitView();
@@ -124,6 +151,10 @@ signals:
     void reducedMotionChanged();
     void exportTargetsChanged();
     void dirtyChanged();
+    void captureElapsedChanged();
+    void liveNotesChanged();
+    void midiStatusChanged();
+    void synthStatusChanged();
     void glitchPulse(const QString &reason);
     void quitConfirmationRequested();
 
@@ -132,18 +163,24 @@ private:
     void setErrorMessage(const QString &text);
     void updateChordTelemetry();
     void triggerPulse(const QString &reason);
+    void updateMirroredMidiNotes(double seconds);
+    void stopMirroredMidiNotes();
 
     NoteModel m_noteModel;
     WorkerClient *m_worker = nullptr;
     ExportManager *m_exporter = nullptr;
     FilePicker *m_filePicker = nullptr;
-    QTimer m_playTimer;
+    AudioCapture *m_audioCapture = nullptr;
+    MidiEngine *m_midiEngine = nullptr;
+    SynthPlayer *m_synthPlayer = nullptr;
 
     int m_activeView = PianoRoll;
     bool m_splitView = false;
     bool m_playing = false;
     bool m_recording = false;
     double m_playhead = 0.0;
+    QVector<int> m_livePitches;
+    QSet<QPair<int, int>> m_mirroredMidiNotes;
     QString m_keySignature = QStringLiteral("C maj");
     QString m_tuning = QStringLiteral("12-EDO");
     QString m_currentChord = QStringLiteral("---");

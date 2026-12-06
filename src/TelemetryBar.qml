@@ -8,12 +8,38 @@ Rectangle {
     height: 44
     color: theme.surface
 
+    Connections {
+        target: backend
+        function onGlitchPulse() {
+            if (!backend.reducedMotion)
+                telemetryPulse.restart()
+        }
+    }
+
     Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
         height: 1
         color: theme.border
+    }
+
+    Rectangle {
+        id: pulseLine
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        height: 2
+        color: theme.accent
+        opacity: 0.0
+        visible: opacity > 0.001 && !backend.reducedMotion
+
+        SequentialAnimation {
+            id: telemetryPulse
+            NumberAnimation { target: pulseLine; property: "opacity"; from: 0.0; to: 1.0; duration: 40 }
+            NumberAnimation { target: pulseLine; property: "opacity"; to: 0.3; duration: 45 }
+            NumberAnimation { target: pulseLine; property: "opacity"; to: 0.0; duration: 90 }
+        }
     }
 
     RowLayout {
@@ -170,9 +196,40 @@ Rectangle {
             }
         }
 
+        // Live MIDI held pitches indicator
+        Rectangle {
+            visible: backend.liveNotes.length > 0
+            width: 1
+            Layout.fillHeight: true
+            Layout.topMargin: 8
+            Layout.bottomMargin: 8
+            color: theme.border
+        }
+
+        ColumnLayout {
+            visible: backend.liveNotes.length > 0
+            spacing: 0
+            Label {
+                text: qsTr("LIVE MIDI")
+                font.family: "Monospace"
+                font.pixelSize: 9
+                font.letterSpacing: 1.0
+                color: theme.accent
+            }
+            Label {
+                text: backend.liveNotesText
+                font.family: "Monospace"
+                font.pixelSize: 12
+                font.bold: true
+                color: theme.accent
+                elide: Text.ElideRight
+                Layout.maximumWidth: 160
+            }
+        }
+
         Item { Layout.fillWidth: true }
 
-        // Status readout + worker LED
+        // Status readout + MIDI & worker LEDs
         RowLayout {
             spacing: 8
             Label {
@@ -183,6 +240,21 @@ Rectangle {
                 opacity: 0.72
                 elide: Text.ElideRight
                 Layout.maximumWidth: 260
+            }
+
+            Rectangle {
+                width: 6
+                height: 6
+                radius: 3
+                color: backend.liveNotes.length > 0 ? theme.accent : (backend.midiAvailable ? theme.color(2) : theme.border)
+            }
+
+            Label {
+                text: "MIDI"
+                font.family: "Monospace"
+                font.pixelSize: 10
+                color: backend.liveNotes.length > 0 ? theme.accent : theme.foreground
+                opacity: backend.midiAvailable || backend.liveNotes.length > 0 ? 0.85 : 0.4
             }
 
             Rectangle {
